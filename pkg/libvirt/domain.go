@@ -304,8 +304,9 @@ const balloonStatsPeriod = 5
 //
 //   - KVM, q35 (virt on arm64), the host CPU passed through
 //   - UEFI: libvirt picks the firmware from the QEMU descriptors, restricted to
-//     flash images without secure boot. Without type='pflash', Ubuntu's
-//     descriptors make it pick the AMD SEV build, which AppArmor refuses.
+//     flash images without secure boot. No loader element: libvirt refuses a
+//     loader type together with firmware autoselection, and the secure-boot
+//     filter above is what keeps it off the SEV build.
 //   - one qcow2 disk on virtio with writeback cache (O_DIRECT fails on
 //     mergerfs), and a SATA CD-ROM drive that is always there, so an ISO can
 //     be inserted or ejected while the VM runs; the CD-ROM boots first when
@@ -349,7 +350,6 @@ func BuildDomainXML(spec DomainSpec) (string, error) {
 	case FirmwareUEFI:
 		d.OS.Firmware = "efi"
 		d.OS.FirmwareEl = &firmwareXML{Features: []firmwareFeatureXML{{Enabled: "no", Name: "secure-boot"}}}
-		d.OS.Loader = &loaderXML{Type: "pflash"}
 	case FirmwareBIOS:
 		if spec.Arch != "x86_64" {
 			return "", fmt.Errorf("firmware %q is not available on %s", spec.Firmware, spec.Arch)

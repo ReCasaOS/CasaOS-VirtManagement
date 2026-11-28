@@ -14,7 +14,6 @@
     <firmware>
       <feature enabled="no" name="secure-boot"></feature>
     </firmware>
-    <loader type="pflash"></loader>
   </os>
   <features>
     <acpi></acpi>

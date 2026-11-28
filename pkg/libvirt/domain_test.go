@@ -288,6 +288,31 @@ func TestPoolNameFor(t *testing.T) {
 	}
 }
 
+// libvirt 8.6 to 9.1 refuses a loader type next to firmware='efi' (Debian 12
+// has 9.0, CasaOS-VirtManagement#16); the others need it to stay off the SEV build.
+func TestBuildDomainXMLLoaderTypeByLibvirt(t *testing.T) {
+	for version, want := range map[uint64]bool{
+		0: true, 8000000: true, 8005000: true, 8006000: false, 9000000: false, 9001000: false,
+		9002000: true, 10000000: true, 12000000: true,
+	} {
+		got, err := BuildDomainXML(DomainSpec{
+			Name: "0badcafe", Title: "t", VCPUs: 1, MemoryMiB: 512, Firmware: FirmwareUEFI,
+			DiskPath: "/DATA/VM/0badcafe.qcow2", NIC: NIC{Type: NICNetwork, Source: "default"}, Arch: "x86_64",
+			LibvirtVersion: version,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if has := strings.Contains(got, `<loader type="pflash">`); has != want {
+			t.Errorf("libvirt %d: loader type present %v, want %v", version, has, want)
+		}
+		if !strings.Contains(got, `firmware="efi"`) || !strings.Contains(got, `name="secure-boot"`) {
+			t.Errorf("libvirt %d: firmware autoselection without secure boot is gone from\n%s", version, got)
+		}
+	}
+}
+
 // New VMs ask the balloon for guest memory statistics, or memory/used would
 // never have a value. The balloon is already one of the five PCI devices
 // pcieRootPorts leaves room for, so it adds no root port, on either arch.

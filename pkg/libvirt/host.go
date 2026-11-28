@@ -11,6 +11,7 @@ import (
 // Host is what libvirt says about the machine it runs on.
 type Host struct {
 	LibvirtVersion string
+	Version        uint64 // as libvirt packs it: major*1000000 + minor*1000 + release
 	CPUs           int
 	MemoryMiB      int
 	KVM            bool
@@ -27,6 +28,7 @@ func GetHost(l *golibvirt.Libvirt) (Host, error) {
 		return host, fmt.Errorf("get libvirt version: %w", err)
 	}
 	host.LibvirtVersion = FormatVersion(version)
+	host.Version = version
 
 	_, memoryKiB, cpus, _, _, _, _, _, err := l.NodeGetInfo()
 	if err != nil {

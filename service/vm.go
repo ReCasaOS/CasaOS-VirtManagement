@@ -479,6 +479,8 @@ func (s *VMs) Create(req codegen.VMCreate) (codegen.VM, bool, error) {
 		NIC:       nic,
 		Arch:      libvirtArch(),
 		OS:        osOf(req.Os),
+
+		LibvirtVersion: host.Version,
 	}
 	if hasImg && img.ISO {
 		spec.ISOPath = img.Path

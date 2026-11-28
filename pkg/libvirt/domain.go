@@ -70,6 +70,9 @@ type DomainSpec struct {
 	NIC       NIC
 	Arch      string // x86_64 or aarch64
 	OS        string // for the icon; empty: none
+
+	// LibvirtVersion is the host's libvirt, as it packs it; 0: not known.
+	LibvirtVersion uint64
 }
 
 // NIC types: what libvirt calls the interface.
@@ -300,12 +303,22 @@ const pcieRootPorts = 12
 // statistics; the sampler reads them every few seconds.
 const balloonStatsPeriod = 5
 
+// refusesLoaderType reports whether this libvirt fails a domain that has both
+// firmware autoselection and a loader type ("loader attribute 'type' cannot be
+// specified when firmware autoselection is enabled"): the check came with
+// 8.6.0 and left with 9.2.0.
+func refusesLoaderType(version uint64) bool {
+	return version >= 8006000 && version < 9002000
+}
+
 // BuildDomainXML writes the libvirt definition of a new VM.
 //
 //   - KVM, q35 (virt on arm64), the host CPU passed through
 //   - UEFI: libvirt picks the firmware from the QEMU descriptors, restricted to
 //     flash images without secure boot. Without type='pflash', Ubuntu's
 //     descriptors make it pick the AMD SEV build, which AppArmor refuses.
+//     libvirt 8.6 to 9.1 (Debian 12 has 9.0) refuses a loader type next to
+//     firmware='efi', so there the loader element is left out.
 //   - one qcow2 disk on virtio with writeback cache (O_DIRECT fails on
 //     mergerfs), and a SATA CD-ROM drive that is always there, so an ISO can
 //     be inserted or ejected while the VM runs; the CD-ROM boots first when
@@ -349,7 +362,9 @@ func BuildDomainXML(spec DomainSpec) (string, error) {
 	case FirmwareUEFI:
 		d.OS.Firmware = "efi"
 		d.OS.FirmwareEl = &firmwareXML{Features: []firmwareFeatureXML{{Enabled: "no", Name: "secure-boot"}}}
-		d.OS.Loader = &loaderXML{Type: "pflash"}
+		if !refusesLoaderType(spec.LibvirtVersion) {
+			d.OS.Loader = &loaderXML{Type: "pflash"}
+		}
 	case FirmwareBIOS:
 		if spec.Arch != "x86_64" {
 			return "", fmt.Errorf("firmware %q is not available on %s", spec.Firmware, spec.Arch)

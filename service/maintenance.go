@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -51,7 +52,59 @@ type maintenance struct {
 
 type maintenanceRecord struct {
 	Running []string `json:"running"`
+	// Boot is the boot of the machine the VMs were asked to shut down in: after a restart, a VM that runs was started by libvirt and is not on its way down.
+	Boot string `json:"boot"`
+	// ResumingSince is when resume was first called: what cannot be started is given up after a while.
+	ResumingSince time.Time `json:"resuming_since"`
 }
+
+var (
+	// maintenanceSettle is how long, in the boot it was asked to shut down in, a VM that is still up is waited for at resume: it may be on its way down, and is started again when it is off.
+	maintenanceSettle = 3 * time.Minute
+	// maintenanceGiveUp is how long a VM that libvirt will not start is tried again for. The core tells the owner before that.
+	maintenanceGiveUp = 6 * time.Minute
+	// bootID names this boot of the machine; "" when the kernel does not say.
+	bootID = func() string {
+		data, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+		return strings.TrimSpace(string(data))
+	}
+)
+
+// writeRecord writes the record whole or not at all, and on the disk before it has its name: a power cut must not leave an empty one, which would start nothing again.
+func writeRecord(record maintenanceRecord) error {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(maintenanceFile()), 0o755); err != nil {
+		return err
+	}
+	tmp := maintenanceFile() + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp, maintenanceFile())
+}
+
+// InMaintenance says whether the module is preparing for, or ready for, an upgrade of the operating system: no VM is started or created meanwhile.
+func (s *VMs) InMaintenance() bool {
+	s.maint.mu.Lock()
+	defer s.maint.mu.Unlock()
+
+	return s.maint.state != ""
+}
+
+var errMaintenance = fmt.Errorf("%w: the machine is getting ready for an upgrade of the operating system", ErrConflict)
 
 func maintenanceFile() string { return filepath.Join(config.StatsInfo.Path, "maintenance.json") }
 
@@ -86,26 +139,13 @@ func (s *VMs) PrepareMaintenance() error {
 			return err
 		}
 
-		record := maintenanceRecord{Running: []string{}}
+		record := maintenanceRecord{Running: []string{}, Boot: bootID()}
 		for _, dom := range domains {
 			if state, _, err := l.DomainGetState(dom, 0); err == nil && up(golibvirt.DomainState(state)) {
 				record.Running = append(record.Running, uuidString(dom.UUID))
 			}
 		}
-
-		data, err := json.Marshal(record)
-		if err != nil {
-			return err
-		}
-		if err := os.MkdirAll(filepath.Dir(maintenanceFile()), 0o755); err != nil {
-			return err
-		}
-		// whole or not at all: a half-written record would start nothing again
-		tmp := maintenanceFile() + ".tmp"
-		if err := os.WriteFile(tmp, data, 0o600); err != nil {
-			return err
-		}
-		if err := os.Rename(tmp, maintenanceFile()); err != nil {
+		if err := writeRecord(record); err != nil {
 			return err
 		}
 	} else if err != nil {
@@ -159,7 +199,7 @@ func (s *VMs) shutDownAll(ctx context.Context) {
 				continue
 			}
 			left++
-			if ask {
+			if ask && ctx.Err() == nil { // resume may have been called meanwhile: nothing more is asked to stop
 				if golibvirt.DomainState(state) == golibvirt.DomainPaused {
 					// a frozen guest does not see the power button
 					_ = l.DomainResume(dom)
@@ -200,9 +240,11 @@ func (s *VMs) MaintenanceStatus() (state, detail string) {
 }
 
 // ResumeMaintenance ends the maintenance: the VMs that were running when it was prepared and
-// are shut off are started (the ones libvirt started by itself at boot are left alone), and
-// the record goes. It gives the VMs that could not be started, which are only told: an error
-// is libvirt not answering, and the caller tries again. Called with no record, it does nothing.
+// are shut off are started (the ones libvirt started by itself at boot are left alone). It
+// gives the VMs that were deleted since. It answers with an error, and keeps the record, while
+// a VM is not as it was: one that is still up in the boot it was asked to shut down in (it may
+// be on its way down) is waited for for maintenanceSettle, and one that libvirt will not start
+// is tried again for maintenanceGiveUp; the caller tries again. Called with no record, it does nothing.
 func (s *VMs) ResumeMaintenance() ([]string, error) {
 	m := &s.maint
 	m.mu.Lock()
@@ -228,33 +270,62 @@ func (s *VMs) ResumeMaintenance() ([]string, error) {
 
 	var record maintenanceRecord
 	if err := json.Unmarshal(data, &record); err != nil {
-		logger.Error("the record of the maintenance cannot be read: no VM is started again", zap.Error(err))
+		// kept: which VMs ran is not known, and the caller is the one who can say so
+		return nil, fmt.Errorf("the record of the maintenance cannot be read: %w", err)
 	}
+	if record.ResumingSince.IsZero() {
+		record.ResumingSince = time.Now().UTC()
+	}
+	since := time.Since(record.ResumingSince)
+	sameBoot := record.Boot != "" && record.Boot == bootID()
 
-	failed := []string{}
+	gone, left := []string{}, []string{}
 	for _, text := range record.Running {
 		id, err := uuid.Parse(text)
 		if err != nil {
 			continue
 		}
 		dom, err := l.DomainLookupByUUID(golibvirt.UUID(id))
+		if libvirt.IsNotFound(err) {
+			gone = append(gone, text)
+			continue
+		}
+		var state int32
 		if err == nil {
-			var state int32
-			if state, _, err = l.DomainGetState(dom, 0); err == nil && golibvirt.DomainState(state) == golibvirt.DomainShutoff {
-				err = l.DomainCreate(dom)
-			}
+			state, _, err = l.DomainGetState(dom, 0)
+		}
+		switch {
+		case err != nil:
+		case golibvirt.DomainState(state) == golibvirt.DomainShutoff:
+			err = l.DomainCreate(dom)
+		case sameBoot && since < maintenanceSettle:
+			left = append(left, text)
+			continue
+		default:
+			// up, and not on its way down any more: as it was
+			continue
 		}
 		if err != nil {
-			if !libvirt.IsNotFound(err) {
-				logger.Error("a VM could not be started again after the maintenance", zap.String("vm", text), zap.Error(err))
+			if since < maintenanceGiveUp {
+				left = append(left, text)
+				continue
 			}
-			failed = append(failed, text)
+			logger.Error("a VM could not be started again after the maintenance, and is given up", zap.String("vm", text), zap.Error(err))
 		}
+	}
+
+	if len(left) > 0 {
+		record.Running = left
+		if err := writeRecord(record); err != nil {
+			return nil, err
+		}
+
+		return nil, fmt.Errorf("%w: %d VM(s) are not running again yet", ErrConflict, len(left))
 	}
 
 	if err := os.Remove(maintenanceFile()); err != nil {
 		return nil, err
 	}
 
-	return failed, nil
+	return gone, nil
 }

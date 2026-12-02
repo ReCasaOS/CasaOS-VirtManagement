@@ -724,15 +724,18 @@ paths:
       summary: End the maintenance after an upgrade of the operating system
       description: |-
         For the core only. Starts the VMs that were running when the maintenance was prepared and
-        are shut off, and forgets them. `data` lists the VMs that could not be started (deleted
-        since, or refused by libvirt). It can be called again, and does nothing when no
+        are shut off, and forgets them. `data` lists the VMs that were deleted since. It can be called again, and does nothing when no
         maintenance was prepared.
 
-        Errors: 503 while libvirt does not answer (the core tries again).
+        Errors: 409 while a VM is not running again yet (it is still shutting down, or libvirt
+        would not start it: the record is kept), 503 while libvirt does not answer. The core
+        tries again after either.
       operationId: resumeMaintenance
       tags:
         - Maintenance methods
       responses:
+        "409":
+          $ref: "#/components/responses/ResponseConflict"
         "200":
           description: OK
           content:

@@ -369,6 +369,10 @@ func newName(l *golibvirt.Libvirt, storagePath string) (string, error) {
 // Create defines a VM. It returns true when the disk is being imported in the
 // background, and the VM is in state creating.
 func (s *VMs) Create(req codegen.VMCreate) (codegen.VM, bool, error) {
+	if s.InMaintenance() {
+		return codegen.VM{}, false, errMaintenance
+	}
+
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		return codegen.VM{}, false, fmt.Errorf("%w: the title is empty", ErrInvalid)
@@ -881,6 +885,10 @@ func (s *VMs) ChangeState(id uuid.UUID, action codegen.VMAction) (codegen.VM, er
 
 	if s.isCreating(uuidString(dom.UUID)) {
 		return codegen.VM{}, fmt.Errorf("%w: the VM is still being created", ErrConflict)
+	}
+
+	if (action == codegen.Start || action == codegen.Resume) && s.InMaintenance() {
+		return codegen.VM{}, errMaintenance
 	}
 
 	switch action {

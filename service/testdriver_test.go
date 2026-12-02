@@ -10,11 +10,14 @@ package service
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ReCasaOS/CasaOS-VirtManagement/codegen"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/config"
@@ -290,5 +293,70 @@ func TestDriverShares(t *testing.T) {
 	}
 	if vm.Shares == nil || len(*vm.Shares) != 0 {
 		t.Fatalf("stopped sharing: %+v", vm.Shares)
+	}
+}
+
+// The maintenance around an upgrade of the operating system: every VM that is up is shut
+// down, the ones that were running are started again, and the record of them goes.
+func TestDriverMaintenance(t *testing.T) {
+	vms, _ := testDriverVMs(t)
+
+	oldStats, oldPoll := config.StatsInfo.Path, maintenancePoll
+	config.StatsInfo.Path, maintenancePoll = t.TempDir(), 10*time.Millisecond
+	t.Cleanup(func() { config.StatsInfo.Path, maintenancePoll = oldStats, oldPoll })
+
+	stateOf := func(name string) string {
+		list, err := vms.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, vm := range list {
+			if vm.Name == name {
+				return string(vm.State)
+			}
+		}
+		t.Fatalf("no VM is called %s", name)
+		return ""
+	}
+	if state, _ := vms.MaintenanceStatus(); state != MaintenanceFailed {
+		t.Fatalf("a module that was not asked to prepare says %s", state)
+	}
+	if got := stateOf("test"); got != libvirt.StateRunning {
+		t.Fatalf("the test driver's domain is %s", got)
+	}
+
+	for range 2 { // asked twice: the second changes nothing
+		if err := vms.PrepareMaintenance(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for state, detail := vms.MaintenanceStatus(); state != MaintenanceReady; state, detail = vms.MaintenanceStatus() {
+		if state == MaintenanceFailed || time.Now().After(deadline) {
+			t.Fatalf("the maintenance is %s (%s)", state, detail)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := stateOf("test"); got != libvirt.StateShutOff {
+		t.Fatalf("ready with a VM that is %s", got)
+	}
+
+	// prepared again before the resume (the upgrade was refused and tried again): the VM that was running is still the one to start
+	if err := vms.PrepareMaintenance(); err != nil {
+		t.Fatal(err)
+	}
+
+	failed, err := vms.ResumeMaintenance()
+	if err != nil || len(failed) != 0 {
+		t.Fatalf("resume: %v, %v", failed, err)
+	}
+	if got := stateOf("test"); got != libvirt.StateRunning {
+		t.Errorf("after the resume the VM is %s", got)
+	}
+	if _, err := os.Stat(maintenanceFile()); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the record is still there: %v", err)
+	}
+	if failed, err := vms.ResumeMaintenance(); err != nil || len(failed) != 0 {
+		t.Errorf("a second resume: %v, %v", failed, err)
 	}
 }

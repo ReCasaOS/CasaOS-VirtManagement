@@ -179,3 +179,21 @@ func TestTheHostWithoutItsPaths(t *testing.T) {
 		t.Errorf("a reason appeared: %q", *got.Reason)
 	}
 }
+
+// The maintenance is the core's to ask for: the administrator, signed in, is answered 403 on
+// each of its routes, before anything is asked of the VMs (v has none).
+func TestTheMaintenanceIsForTheCoreOnly(t *testing.T) {
+	rolesRuntime(t, true)
+	v := &VirtManagement{}
+	for name, handler := range map[string]func(echo.Context) error{
+		"prepare": v.PrepareMaintenance, "status": v.GetMaintenanceStatus, "resume": v.ResumeMaintenance,
+	} {
+		ctx := caller("1", false)
+		if err := handler(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := ctx.Response().Status; got != http.StatusForbidden {
+			t.Errorf("%s answered the administrator %d, want 403", name, got)
+		}
+	}
+}

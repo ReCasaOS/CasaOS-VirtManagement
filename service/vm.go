@@ -49,6 +49,9 @@ type VMs struct {
 
 	// Uploads writes images the browser sends into the iso folder.
 	Uploads *Uploads
+
+	// maint is the maintenance around an upgrade of the operating system.
+	maint maintenance
 }
 
 func NewVMs(ctx context.Context, conn *libvirt.Conn, events *Events, net libvirt.NetworkSpec, fw *firewall.Firewall) *VMs {

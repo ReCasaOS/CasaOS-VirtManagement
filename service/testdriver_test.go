@@ -10,16 +10,20 @@ package service
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ReCasaOS/CasaOS-VirtManagement/codegen"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/config"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/firewall"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/libvirt"
+	"github.com/google/uuid"
 )
 
 // iptablesCalls records what the firewall would have run.
@@ -290,5 +294,124 @@ func TestDriverShares(t *testing.T) {
 	}
 	if vm.Shares == nil || len(*vm.Shares) != 0 {
 		t.Fatalf("stopped sharing: %+v", vm.Shares)
+	}
+}
+
+// The maintenance around an upgrade of the operating system: every VM that is up is shut
+// down, the ones that were running are started again, and the record of them goes.
+func TestDriverMaintenance(t *testing.T) {
+	vms, _ := testDriverVMs(t)
+
+	oldStats, oldPoll := config.StatsInfo.Path, maintenancePoll
+	config.StatsInfo.Path, maintenancePoll = t.TempDir(), 10*time.Millisecond
+	t.Cleanup(func() { config.StatsInfo.Path, maintenancePoll = oldStats, oldPoll })
+
+	stateOf := func(name string) string {
+		list, err := vms.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, vm := range list {
+			if vm.Name == name {
+				return string(vm.State)
+			}
+		}
+		t.Fatalf("no VM is called %s", name)
+		return ""
+	}
+	idOf := func(name string) uuid.UUID {
+		list, err := vms.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, vm := range list {
+			if vm.Name == name {
+				return vm.Id
+			}
+		}
+		t.Fatalf("no VM is called %s", name)
+		return uuid.UUID{}
+	}
+	if state, _ := vms.MaintenanceStatus(); state != MaintenanceFailed {
+		t.Fatalf("a module that was not asked to prepare says %s", state)
+	}
+	if got := stateOf("test"); got != libvirt.StateRunning {
+		t.Fatalf("the test driver's domain is %s", got)
+	}
+
+	for range 2 { // asked twice: the second changes nothing
+		if err := vms.PrepareMaintenance(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for state, detail := vms.MaintenanceStatus(); state != MaintenanceReady; state, detail = vms.MaintenanceStatus() {
+		if state == MaintenanceFailed || time.Now().After(deadline) {
+			t.Fatalf("the maintenance is %s (%s)", state, detail)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := stateOf("test"); got != libvirt.StateShutOff {
+		t.Fatalf("ready with a VM that is %s", got)
+	}
+
+	// no VM is started while the machine is getting ready
+	if _, err := vms.ChangeState(idOf("test"), codegen.Start); !errors.Is(err, ErrConflict) {
+		t.Errorf("a VM was started during the maintenance: %v", err)
+	}
+
+	// prepared again before the resume (the upgrade was refused and tried again): the VM that was running is still the one to start
+	if err := vms.PrepareMaintenance(); err != nil {
+		t.Fatal(err)
+	}
+
+	failed, err := vms.ResumeMaintenance()
+	if err != nil || len(failed) != 0 {
+		t.Fatalf("resume: %v, %v", failed, err)
+	}
+	if got := stateOf("test"); got != libvirt.StateRunning {
+		t.Errorf("after the resume the VM is %s", got)
+	}
+	if _, err := os.Stat(maintenanceFile()); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the record is still there: %v", err)
+	}
+	if failed, err := vms.ResumeMaintenance(); err != nil || len(failed) != 0 {
+		t.Errorf("a second resume: %v, %v", failed, err)
+	}
+}
+
+// A VM that is still up when resume is called, in the boot it was asked to shut down in, may
+// be on its way down: the record is kept and the caller told to come back. After a restart of
+// the machine a VM that runs is as it was, and one that was deleted is named.
+func TestDriverMaintenanceWaitsForAVMThatIsStillGoingDown(t *testing.T) {
+	vms, _ := testDriverVMs(t)
+
+	oldStats, oldBoot := config.StatsInfo.Path, bootID
+	config.StatsInfo.Path, bootID = t.TempDir(), func() string { return "boot-1" }
+	t.Cleanup(func() { config.StatsInfo.Path, bootID = oldStats, oldBoot })
+
+	list, err := vms.List()
+	if err != nil || len(list) == 0 {
+		t.Fatal(err)
+	}
+	id := list[0].Id.String()
+	if err := writeRecord(maintenanceRecord{Running: []string{id, "6a1f0c3e-0000-4000-8000-000000000001"}, Boot: "boot-1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := vms.ResumeMaintenance(); !errors.Is(err, ErrConflict) {
+		t.Fatalf("resume with a VM that may be going down: %v", err)
+	}
+	if _, err := os.Stat(maintenanceFile()); err != nil {
+		t.Fatalf("the record went: %v", err)
+	}
+
+	bootID = func() string { return "boot-2" }
+	gone, err := vms.ResumeMaintenance()
+	if err != nil || len(gone) != 0 {
+		t.Fatalf("resume after a restart: %v, %v", gone, err)
+	}
+	if _, err := os.Stat(maintenanceFile()); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the record is still there: %v", err)
 	}
 }

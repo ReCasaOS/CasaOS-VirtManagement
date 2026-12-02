@@ -28,6 +28,10 @@ tags:
     description: |-
       methods for the VMs' resource history and their alert rules
 
+  - name: Maintenance methods
+    description: |-
+      what the core calls around an upgrade of the operating system
+
   - name: Host
     description: |-
       <SchemaDefinition schemaRef="#/components/schemas/Host" />
@@ -672,6 +676,85 @@ paths:
         "404":
           $ref: "#/components/responses/ResponseNotFound"
 
+  /maintenance/prepare:
+    post:
+      summary: Get ready for an upgrade of the operating system
+      description: |-
+        For the core only (a loopback request with the internal secret; anyone else is answered 403).
+        Asks every VM that is up to shut down (ACPI) and returns at once; `GET /maintenance/status`
+        says when they are all off. No VM is forced off. Which VMs were running is kept for
+        `POST /maintenance/resume`. It can be called again.
+
+        Errors: 409 while a VM is being created, 503 while libvirt does not answer.
+      operationId: prepareMaintenance
+      tags:
+        - Maintenance methods
+      responses:
+        "202":
+          $ref: "#/components/responses/ResponseAccepted"
+        "403":
+          $ref: "#/components/responses/ResponseForbidden"
+        "409":
+          $ref: "#/components/responses/ResponseConflict"
+        "503":
+          $ref: "#/components/responses/ResponseServiceUnavailable"
+
+  /maintenance/status:
+    get:
+      summary: Whether the module is ready for an upgrade of the operating system
+      description: |-
+        For the core only. The body is bare: no `data` envelope. `preparing` while a VM is still
+        up, `ready` when none is, `failed` when libvirt stopped answering or the module was not
+        asked to prepare (it was restarted since).
+      operationId: getMaintenanceStatus
+      tags:
+        - Maintenance methods
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MaintenanceStatus"
+        "403":
+          $ref: "#/components/responses/ResponseForbidden"
+
+  /maintenance/resume:
+    post:
+      summary: End the maintenance after an upgrade of the operating system
+      description: |-
+        For the core only. Starts the VMs that were running when the maintenance was prepared and
+        are shut off, and forgets them. `data` lists the VMs that were deleted since. It can be called again, and does nothing when no
+        maintenance was prepared.
+
+        Errors: 409 while a VM is not running again yet (it is still shutting down, or libvirt
+        would not start it: the record is kept), 503 while libvirt does not answer. The core
+        tries again after either.
+      operationId: resumeMaintenance
+      tags:
+        - Maintenance methods
+      responses:
+        "409":
+          $ref: "#/components/responses/ResponseConflict"
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: string
+                      format: uuid
+        "403":
+          $ref: "#/components/responses/ResponseForbidden"
+        "503":
+          $ref: "#/components/responses/ResponseServiceUnavailable"
+
   /stats:
     get:
       summary: List the VMs and their latest resource use
@@ -1054,6 +1137,13 @@ components:
           example:
             message: "Conflict"
 
+    ResponseAccepted:
+      description: Accepted
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/BaseResponse"
+
     ResponseServiceUnavailable:
       description: Service Unavailable
       content:
@@ -1395,6 +1485,20 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/StatsAlert"
+
+    MaintenanceStatus:
+      type: object
+      required:
+        - state
+        - detail
+      properties:
+        state:
+          type: string
+          description: "`preparing`, `ready` or `failed`"
+          example: ready
+        detail:
+          type: string
+          example: ""
 
     BaseResponse:
       properties:

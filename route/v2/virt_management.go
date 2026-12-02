@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/ReCasaOS/CasaOS-Common/external"
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/codegen"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/config"
@@ -42,6 +43,49 @@ func fail(ctx echo.Context, err error) error {
 
 	message := err.Error()
 	return ctx.JSON(status, codegen.BaseResponse{Message: &message})
+}
+
+// coreOnly answers anyone but the box's own services with 403, and says whether it did: the
+// maintenance is the core's to ask for, around an upgrade of the operating system.
+func coreOnly(ctx echo.Context) (refused bool, err error) {
+	if external.IsInternalRequest(ctx.RealIP(), ctx.Request().Header.Get(echo.HeaderAuthorization), config.CommonInfo.RuntimePath) {
+		return false, nil
+	}
+	message := "only the box's own services ask for the maintenance"
+
+	return true, ctx.JSON(http.StatusForbidden, codegen.BaseResponse{Message: &message})
+}
+
+func (v *VirtManagement) PrepareMaintenance(ctx echo.Context) error {
+	if refused, err := coreOnly(ctx); refused {
+		return err
+	}
+	if err := v.vms.PrepareMaintenance(); err != nil {
+		return fail(ctx, err)
+	}
+
+	return ctx.JSON(http.StatusAccepted, codegen.BaseResponse{})
+}
+
+func (v *VirtManagement) GetMaintenanceStatus(ctx echo.Context) error {
+	if refused, err := coreOnly(ctx); refused {
+		return err
+	}
+	state, detail := v.vms.MaintenanceStatus()
+
+	return ctx.JSON(http.StatusOK, codegen.MaintenanceStatus{State: state, Detail: detail})
+}
+
+func (v *VirtManagement) ResumeMaintenance(ctx echo.Context) error {
+	if refused, err := coreOnly(ctx); refused {
+		return err
+	}
+	failed, err := v.vms.ResumeMaintenance()
+	if err != nil {
+		return fail(ctx, err)
+	}
+
+	return ctx.JSON(http.StatusOK, map[string]any{"data": failed})
 }
 
 func (v *VirtManagement) GetHost(ctx echo.Context) error {

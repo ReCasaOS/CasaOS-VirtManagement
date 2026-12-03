@@ -57,6 +57,10 @@ func TestBuildDomainXML(t *testing.T) {
 				t.Fatal(err)
 			}
 			golden(t, name, got)
+			// the host half of the guest agent, which a snapshot freezes the guest's file systems through
+			if !strings.Contains(got, `<channel type="unix">`) || !strings.Contains(got, `<target type="virtio" name="org.qemu.guest_agent.0">`) {
+				t.Errorf("no guest agent channel:\n%s", got)
+			}
 
 			d, err := ParseDomainXML(got)
 			if err != nil {

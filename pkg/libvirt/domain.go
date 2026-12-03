@@ -178,6 +178,18 @@ type devicesXML struct {
 	Inputs      []inputXML      `xml:"input"`
 	RNG         *rngXML         `xml:"rng"`
 	Balloon     *balloonXML     `xml:"memballoon"`
+	Channels    []channelXML    `xml:"channel"`
+}
+
+// channelXML is a virtio serial channel; libvirt picks the socket's path.
+type channelXML struct {
+	Type   string           `xml:"type,attr"`
+	Target channelTargetXML `xml:"target"`
+}
+
+type channelTargetXML struct {
+	Type string `xml:"type,attr"`
+	Name string `xml:"name,attr"`
 }
 
 // balloonXML is the memory balloon. Without a stats period QEMU never asks the
@@ -400,6 +412,8 @@ func BuildDomainXML(spec DomainSpec) (string, error) {
 	d.Devices.Inputs = []inputXML{{Type: "tablet", Bus: "usb"}, {Type: "keyboard", Bus: "usb"}}
 	d.Devices.RNG = &rngXML{Model: "virtio", Backend: rngBackendXML{Model: "random", Value: "/dev/urandom"}}
 	d.Devices.Balloon = &balloonXML{Model: "virtio", Stats: balloonStatsXML{Period: balloonStatsPeriod}}
+	// the guest agent's channel: with qemu-guest-agent in the guest, a snapshot freezes its file systems first
+	d.Devices.Channels = []channelXML{{Type: "unix", Target: channelTargetXML{Type: "virtio", Name: "org.qemu.guest_agent.0"}}}
 
 	out, err := xml.MarshalIndent(d, "", "  ")
 	if err != nil {

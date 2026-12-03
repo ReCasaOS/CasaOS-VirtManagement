@@ -65,5 +65,8 @@
     <memballoon model="virtio">
       <stats period="5"></stats>
     </memballoon>
+    <channel type="unix">
+      <target type="virtio" name="org.qemu.guest_agent.0"></target>
+    </channel>
   </devices>
 </domain>

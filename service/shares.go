@@ -24,7 +24,8 @@ var virtiofsd = libvirt.Virtiofsd
 
 // ValidateShareFolder checks that path is an existing folder strictly under
 // StorageRoots, symlinks resolved, and returns it cleaned. The roots
-// themselves are refused: all of /DATA would hand the guest every app's data.
+// themselves are refused, and so is <root>/AppData: either would hand the
+// guest every app's data. One app's folder under AppData may be given.
 func ValidateShareFolder(path string) (string, error) {
 	if !filepath.IsAbs(path) {
 		return "", fmt.Errorf("%w: give an absolute path", ErrInvalid)
@@ -48,6 +49,9 @@ func ValidateShareFolder(path string) (string, error) {
 
 	if !underStorageRoots(resolved) || slices.Contains(StorageRoots, resolved) {
 		return "", fmt.Errorf("%w: a shared folder goes inside %s", ErrInvalid, strings.Join(StorageRoots, " or "))
+	}
+	if filepath.Base(resolved) == "AppData" && slices.Contains(StorageRoots, filepath.Dir(resolved)) {
+		return "", fmt.Errorf("%w: give one app's folder inside %s, not all of it", ErrInvalid, resolved)
 	}
 
 	return resolved, nil

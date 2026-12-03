@@ -17,7 +17,7 @@ func shareRoots(t *testing.T) (data, media, outside string) {
 		t.Fatal(err)
 	}
 	data, media, outside = filepath.Join(base, "DATA"), filepath.Join(base, "media"), filepath.Join(base, "etc")
-	for _, d := range []string{filepath.Join(data, "AppData"), filepath.Join(media, "sda1", "data_cam"), outside} {
+	for _, d := range []string{filepath.Join(data, "AppData", "jellyfin"), filepath.Join(media, "sda1", "data_cam"), outside} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -43,6 +43,11 @@ func TestValidateShareFolder(t *testing.T) {
 	if got, err := ValidateShareFolder(cam + "/"); err != nil || got != cam {
 		t.Fatalf("%q %v", got, err)
 	}
+	// one app's folder may be given, not the folder of every app's
+	app := filepath.Join(data, "AppData", "jellyfin")
+	if got, err := ValidateShareFolder(app); err != nil || got != app {
+		t.Fatalf("%q %v", got, err)
+	}
 
 	for _, bad := range []string{
 		"relative/path",
@@ -51,6 +56,8 @@ func TestValidateShareFolder(t *testing.T) {
 		filepath.Join(data, "escape"), // a link out of the roots
 		outside,
 		data, // a root itself: every app's data
+		filepath.Join(data, "AppData"),
+		filepath.Join(data, "AppData") + "/",
 		media,
 	} {
 		if _, err := ValidateShareFolder(bad); !errors.Is(err, ErrInvalid) {

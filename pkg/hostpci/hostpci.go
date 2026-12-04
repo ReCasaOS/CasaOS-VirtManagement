@@ -24,8 +24,9 @@ type Function struct {
 	Driver  string // "" if none
 }
 
+// Card is a graphics card of the host, with what shares its IOMMU groups.
 type Card struct {
-	Address            string // function .0 of the display device, "0000:01:00.0"
+	Address            string // the display function's address, "0000:01:00.0"
 	VendorID, DeviceID string // 4 hex digits, no 0x
 	Vendor, Name       string // "nvidia", "NVIDIA GPU (10de:2206)"; as AppManagement's pkg/gpu
 	Driver             string
@@ -107,19 +108,28 @@ func List(sysPCI, sysIOMMU string) (cards []Card, iommu bool) {
 			}
 		}
 
-		if c.Group >= 0 {
-			members, _ := os.ReadDir(filepath.Join(sysIOMMU, strconv.Itoa(c.Group), "devices"))
+		// every function goes to the VM with the card, so every function's group counts;
+		// a group that cannot be read leaves the isolation unknown (Group -1)
+		seen := map[string]bool{}
+		for _, f := range c.Functions {
+			n, err := strconv.Atoi(link(filepath.Join(sysPCI, f.Address), "iommu_group"))
+			members, rerr := os.ReadDir(filepath.Join(sysIOMMU, strconv.Itoa(n), "devices"))
+			if err != nil || rerr != nil || len(members) == 0 {
+				c.Group = -1
+				break
+			}
 			names := make([]string, 0, len(members))
 			for _, m := range members {
 				names = append(names, m.Name())
 			}
 			sort.Strings(names)
-			for _, n := range names {
-				f := function(sysPCI, n)
-				if strings.HasPrefix(n, slot) || strings.HasPrefix(f.Class, "0x0604") || strings.HasPrefix(f.Class, "0x0600") {
+			for _, name := range names {
+				s := function(sysPCI, name)
+				if strings.HasPrefix(name, slot) || seen[name] || strings.HasPrefix(s.Class, "0x0604") || strings.HasPrefix(s.Class, "0x0600") {
 					continue
 				}
-				c.Strangers = append(c.Strangers, f) // an unreadable class counts as a stranger: the safe side
+				seen[name] = true
+				c.Strangers = append(c.Strangers, s) // an unreadable class counts as a stranger: the safe side
 			}
 		}
 

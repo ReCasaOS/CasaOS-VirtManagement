@@ -165,3 +165,36 @@ func TestValidAddress(t *testing.T) {
 		}
 	}
 }
+
+func TestGroupUnreadable(t *testing.T) {
+	m := nvidia()
+	delete(m, "iommu/14/devices/0000:01:00.0/")
+	delete(m, "iommu/14/devices/0000:01:00.1/")
+	m["iommu/15/devices/0000:00:14.0/"] = "" // iommu is on, group 14 is missing
+	pci, io := fake(t, m)
+	c, iommu := List(pci, io)
+	if !iommu || c[0].Group != -1 || c[0].Blocker(true, 2) != "iommu_off" {
+		t.Fatalf("got %+v", c[0])
+	}
+}
+
+func TestSiblingFunctionInOtherGroup(t *testing.T) {
+	m := with(nvidia(), map[string]string{
+		"pci/0000:01:00.1/iommu_group":   "->../../../kernel/iommu_groups/15",
+		"pci/0000:00:14.0/class":         "0x0c0330",
+		"iommu/15/devices/0000:01:00.1/": "",
+		"iommu/15/devices/0000:00:14.0/": "",
+	})
+	delete(m, "iommu/14/devices/0000:01:00.1/")
+	pci, io := fake(t, m)
+	c, _ := List(pci, io)
+	if len(c[0].Strangers) != 1 || c[0].Strangers[0].Address != "0000:00:14.0" || c[0].Blocker(true, 2) != "group_shared" {
+		t.Fatalf("got %+v", c[0])
+	}
+}
+
+func TestUnknownGroupBlocks(t *testing.T) {
+	if got := (Card{Group: -1}).Blocker(true, 2); got != "iommu_off" {
+		t.Fatal(got)
+	}
+}

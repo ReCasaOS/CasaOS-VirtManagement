@@ -136,6 +136,58 @@ paths:
         "200":
           $ref: "#/components/responses/HostUSBOK"
 
+  /host/gpus:
+    get:
+      summary: The host's graphics cards
+      description: |-
+        Every graphics card of the host, whether it can be reserved for VMs (and if not, `blocker` says why), whether it is, and the VM it is given to. For the administrator and the box's own services only.
+
+        `supported` is false where cards cannot be given to VMs (arm64): `cards` is then empty and a reservation is refused.
+      operationId: listHostGPUs
+      tags:
+        - VM methods
+      responses:
+        "200":
+          $ref: "#/components/responses/HostGPUsOK"
+        "403":
+          $ref: "#/components/responses/ResponseForbidden"
+
+  /host/gpus/{address}:
+    parameters:
+      - name: address
+        in: path
+        required: true
+        description: the card's PCI address, its display function
+        schema:
+          type: string
+          pattern: "^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]$"
+          example: "0000:01:00.0"
+
+    put:
+      summary: Reserve a graphics card for VMs, or give it back to the box
+      description: |-
+        `reserved: true` takes every function of the card from the host's drivers and hands it to vfio-pci, so VMs can be given the card and apps no longer see it. A card with a `blocker` is refused; a function libvirt cannot take is reported, and the functions already taken are given back. libvirt is waited for 30 seconds at most: past that the call is refused and the card reads `uncertain` until libvirt answers.
+
+        `reserved: false` gives the card back to the box, refused while a running or paused VM has it.
+
+        Answers the host's cards as they are afterwards. For the administrator and the box's own services only.
+      operationId: reserveHostGPU
+      tags:
+        - VM methods
+      requestBody:
+        $ref: "#/components/requestBodies/ReserveHostGPU"
+      responses:
+        "200":
+          $ref: "#/components/responses/HostGPUsOK"
+        "400":
+          $ref: "#/components/responses/ResponseBadRequest"
+        "403":
+          $ref: "#/components/responses/ResponseForbidden"
+        "409":
+          $ref: "#/components/responses/ResponseConflict"
+        "503":
+          $ref: "#/components/responses/ResponseServiceUnavailable"
+
   /vms:
     get:
       summary: List the virtual machines
@@ -956,6 +1008,13 @@ components:
                 description: the expected SHA-256, in hex; checked when the download ends
                 type: string
 
+    ReserveHostGPU:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/GPUReservation"
+
     SetUSB:
       required: true
       content:
@@ -1211,6 +1270,17 @@ components:
                     type: array
                     items:
                       $ref: "#/components/schemas/HostUSBDevice"
+
+    HostGPUsOK:
+      description: OK
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/BaseResponse"
+              - properties:
+                  data:
+                    $ref: "#/components/schemas/HostGPUs"
 
     VMListOK:
       description: OK
@@ -1536,6 +1606,9 @@ components:
         virtiofs:
           description: virtiofsd is installed, so host folders can be shared with VMs
           type: boolean
+        iommu:
+          description: the host's IOMMU is on (it has IOMMU groups), which a graphics card needs to be given to a VM
+          type: boolean
         cpus:
           type: integer
           example: 4
@@ -1818,6 +1891,117 @@ components:
           format: uuid
         vm_title:
           type: string
+
+    GPUReservation:
+      type: object
+      required:
+        - reserved
+      properties:
+        reserved:
+          description: true reserves the card for VMs, false gives it back to the box
+          type: boolean
+
+    HostGPUs:
+      type: object
+      required:
+        - iommu
+        - supported
+        - cards
+      properties:
+        iommu:
+          description: the host's IOMMU is on
+          type: boolean
+        supported:
+          description: cards can be given to VMs on this machine; false on arm64
+          type: boolean
+        cards:
+          type: array
+          items:
+            $ref: "#/components/schemas/HostGPU"
+
+    HostGPU:
+      type: object
+      required:
+        - address
+        - vendor
+        - name
+        - group
+        - boot_display
+        - functions
+        - strangers
+        - reserved
+      properties:
+        address:
+          description: the PCI address of the card's display function
+          type: string
+          example: "0000:01:00.0"
+        vendor:
+          type: string
+          enum: [intel, amd, nvidia, other]
+          example: nvidia
+        name:
+          type: string
+          example: NVIDIA GPU (10de:2206)
+        driver:
+          description: the host driver the card is bound to; vfio-pci once reserved
+          type: string
+          example: nvidia
+        group:
+          description: the card's IOMMU group; -1 when it has none, or its functions' groups cannot be read
+          type: integer
+          example: 14
+        boot_display:
+          description: the firmware showed the boot on this card; reserving it turns the local screen off
+          type: boolean
+        functions:
+          description: every function of the card, its display function first; all go to the VM with it
+          type: array
+          items:
+            $ref: "#/components/schemas/HostPCIFunction"
+        strangers:
+          description: devices of the card's IOMMU groups that are not the card's, which keep it from being given alone
+          type: array
+          items:
+            $ref: "#/components/schemas/HostPCIFunction"
+        blocker:
+          description: why the card cannot be reserved; absent when it can
+          type: string
+          enum: [iommu_off, group_shared, only_card]
+        reserved:
+          description: the card is reserved for VMs
+          type: boolean
+        pending:
+          description: a reserved card the box did not hand over at start, and why
+          type: string
+          example: not in this box now
+        uncertain:
+          description: libvirt has not answered a request to take the card yet
+          type: boolean
+        moved:
+          description: the card reserved at this address was another one (other vendor:device); the card here is not taken
+          type: boolean
+        vm_id:
+          description: the VM the card is given to, if any
+          type: string
+          format: uuid
+        vm_title:
+          type: string
+
+    HostPCIFunction:
+      type: object
+      required:
+        - address
+        - class
+      properties:
+        address:
+          type: string
+          example: "0000:01:00.1"
+        class:
+          type: string
+          example: "0x040300"
+        driver:
+          type: string
+          example: snd_hda_intel
 
     VMUSBDevice:
       type: object

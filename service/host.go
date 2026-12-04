@@ -9,6 +9,7 @@ import (
 	"github.com/ReCasaOS/CasaOS-VirtManagement/codegen"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/config"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/hostnet"
+	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/hostpci"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/libvirt"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
@@ -25,6 +26,9 @@ func Host(conn *libvirt.Conn, net libvirt.NetworkSpec) codegen.Host {
 		Libvirt:        codegen.Unavailable,
 		StoragePath:    config.StoragePath(),
 	}
+
+	_, iommu := hostpci.List(hostpci.SysPCI, hostpci.SysIOMMU)
+	host.Iommu = &iommu
 
 	if devices, err := hostnet.Read(hostnet.SysClassNet, net.Bridge); err != nil {
 		logger.Error("error when listing the host's network devices", zap.Error(err))

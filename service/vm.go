@@ -18,6 +18,7 @@ import (
 	"github.com/ReCasaOS/CasaOS-VirtManagement/codegen"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/config"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/firewall"
+	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/hostpci"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/libvirt"
 	golibvirt "github.com/digitalocean/go-libvirt"
 	"github.com/google/uuid"
@@ -52,12 +53,24 @@ type VMs struct {
 
 	// maint is the maintenance around an upgrade of the operating system.
 	maint maintenance
+
+	// graphics cards reserved for VMs (gpus.go): gpuMu lets one reservation,
+	// release or resume run at a time; the paths and the detach limit are
+	// fields so a test points them at a fake /sys and a temp folder
+	gpuMu                     sync.Mutex
+	sysPCI, sysIOMMU          string
+	gpuStateFile, gpuAppsFile string
+	detachLimit               time.Duration
+	nodeDevs                  nodeDevices
+	gpuMarks                  gpuMarks
 }
 
 func NewVMs(ctx context.Context, conn *libvirt.Conn, events *Events, net libvirt.NetworkSpec, fw *firewall.Firewall) *VMs {
 	downloads := NewDownloads(ctx, func() string { return filepath.Join(config.StoragePath(), ISOFolderName) })
 	return &VMs{conn: conn, events: events, ctx: ctx, creating: map[string]bool{}, net: net, fw: fw,
-		Downloads: downloads, Uploads: NewUploads(downloads, config.MaxUploadBytes())}
+		Downloads: downloads, Uploads: NewUploads(downloads, config.MaxUploadBytes()),
+		sysPCI: hostpci.SysPCI, sysIOMMU: hostpci.SysIOMMU, gpuStateFile: GPUStateFile, gpuAppsFile: GPUAppsFile,
+		detachLimit: 30 * time.Second, nodeDevs: libvirtNodeDevices{conn}}
 }
 
 // Network is the CasaOS network.

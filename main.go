@@ -103,8 +103,6 @@ func main() {
 	})
 	conn.OnConnect(events.WatchLifecycle)
 
-	go conn.Run(ctx)
-
 	vms := service.NewVMs(ctx, conn, events, vmNet, firewall.New())
 	vms.Downloads.CleanParts()
 	conn.OnConnect(vms.PrepareNetwork)
@@ -112,6 +110,9 @@ func main() {
 	// it on its own goroutine, so a slow libvirt never holds the start
 	var resumeGPUs sync.Once
 	conn.OnConnect(func(context.Context, *golibvirt.Libvirt) { resumeGPUs.Do(vms.ResumeReservations) })
+
+	// every hook is registered: libvirt can be dialled
+	go conn.Run(ctx)
 	go vms.RunFirewall(ctx)
 
 	// setup listener

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -569,13 +570,27 @@ type hostdevXML struct {
 	Type    string           `xml:"type,attr"`
 	Managed string           `xml:"managed,attr,omitempty"`
 	Source  hostdevSourceXML `xml:"source"`
+	// where a PCI device sits in the guest
+	Address *pciAddressXML `xml:"address"`
+}
+
+// pciAddressXML is a PCI address: the host's inside a hostdev's source, the
+// guest's directly in the hostdev.
+type pciAddressXML struct {
+	Type          string `xml:"type,attr,omitempty"`
+	Domain        string `xml:"domain,attr"`
+	Bus           string `xml:"bus,attr"`
+	Slot          string `xml:"slot,attr"`
+	Function      string `xml:"function,attr"`
+	Multifunction string `xml:"multifunction,attr,omitempty"`
 }
 
 type hostdevSourceXML struct {
 	// optional: the VM starts without the device when it is not plugged in
-	StartupPolicy string  `xml:"startupPolicy,attr,omitempty"`
-	Vendor        *hexXML `xml:"vendor"`
-	Product       *hexXML `xml:"product"`
+	StartupPolicy string         `xml:"startupPolicy,attr,omitempty"`
+	Vendor        *hexXML        `xml:"vendor"`
+	Product       *hexXML        `xml:"product"`
+	Address       *pciAddressXML `xml:"address"`
 }
 
 type hexXML struct {
@@ -599,6 +614,117 @@ func BuildUSBHostdevXML(u USBDevice) (string, error) {
 		},
 	})
 	return string(out), err
+}
+
+// PCIDevice is a PCI function of the host, or the card it is function 0 of.
+type PCIDevice struct {
+	Address string // "0000:01:00.0"
+}
+
+var pciHostAddress = regexp.MustCompile(`^([0-9a-f]{4}):([0-9a-f]{2}):([0-9a-f]{2})\.([0-7])$`)
+
+// BuildPCIHostdevXML writes the host function host ("0000:01:00.0") as a
+// device to attach, on the guest's bus guestBus (a root port's index), slot 0,
+// at function. multifunction is written on function 0 only: the guest needs it
+// to see the card's other functions.
+func BuildPCIHostdevXML(host string, guestBus, function int, multifunction bool) (string, error) {
+	m := pciHostAddress.FindStringSubmatch(host)
+	if m == nil {
+		return "", fmt.Errorf("PCI address %q is not domain:bus:slot.function in hex", host)
+	}
+	if guestBus < 1 || guestBus > 255 || function < 0 || function > 7 {
+		return "", fmt.Errorf("guest PCI bus %d function %d out of range", guestBus, function)
+	}
+
+	guest := &pciAddressXML{Type: "pci", Domain: "0x0000", Bus: fmt.Sprintf("0x%02x", guestBus), Slot: "0x00", Function: fmt.Sprintf("0x%x", function)}
+	if multifunction && function == 0 {
+		guest.Multifunction = "on"
+	}
+
+	out, err := xml.Marshal(hostdevXML{
+		Mode:    "subsystem",
+		Type:    "pci",
+		Managed: "no",
+		Source: hostdevSourceXML{Address: &pciAddressXML{
+			Domain: "0x" + m[1], Bus: "0x" + m[2], Slot: "0x" + m[3], Function: "0x" + m[4],
+		}},
+		Address: guest,
+	})
+	return string(out), err
+}
+
+// hostAddressOf reads a hostdev's host address back as "0000:01:00.0".
+func hostAddressOf(a *pciAddressXML) (string, bool) {
+	if a == nil {
+		return "", false
+	}
+	var v [4]uint64
+	for i, f := range []string{a.Domain, a.Bus, a.Slot, a.Function} {
+		n, err := strconv.ParseUint(f, 0, 16)
+		if err != nil {
+			return "", false
+		}
+		v[i] = n
+	}
+	return fmt.Sprintf("%04x:%02x:%02x.%x", v[0], v[1], v[2], v[3]), true
+}
+
+// FreeRootPort returns the index of a pcie-root-port of the domain that no
+// device's PCI address uses. It takes the highest free one: a device libvirt
+// has not addressed yet (the XML BuildDomainXML writes) gets the lowest port
+// at define time, so the top is where it will not be taken. Give it the
+// inactive XML libvirt returns, where every device has its address.
+func FreeRootPort(domainXML string) (int, error) {
+	var in struct {
+		Devices struct {
+			Items []struct {
+				XMLName   xml.Name
+				Type      string `xml:"type,attr"`
+				Model     string `xml:"model,attr"`
+				Index     string `xml:"index,attr"`
+				Addresses []struct {
+					Type string `xml:"type,attr"`
+					Bus  string `xml:"bus,attr"`
+				} `xml:"address"`
+			} `xml:",any"`
+		} `xml:"devices"`
+	}
+	if err := xml.Unmarshal([]byte(domainXML), &in); err != nil {
+		return 0, err
+	}
+
+	ports, used := map[int]bool{}, map[int]bool{}
+	pciControllers := 0
+	for _, d := range in.Devices.Items {
+		if d.XMLName.Local == "controller" && d.Type == "pci" && (d.Model == "pcie-root-port" || d.Model == "pcie-root") {
+			// without an index (BuildDomainXML's) libvirt numbers them in order
+			n, err := strconv.Atoi(d.Index)
+			if err != nil {
+				n = pciControllers
+			}
+			pciControllers++
+			if d.Model == "pcie-root-port" {
+				ports[n] = true
+			}
+			continue // a root port sits on the root complex, not on a port
+		}
+		for _, a := range d.Addresses {
+			if n, err := strconv.ParseUint(a.Bus, 0, 16); err == nil && a.Type == "pci" {
+				used[int(n)] = true
+			}
+		}
+	}
+
+	free := -1
+	for n := range ports {
+		if !used[n] && n > free {
+			free = n
+		}
+	}
+	if free < 0 {
+		return 0, errors.New("no free PCIe root port in the VM")
+	}
+	return free, nil
 }
 
 func hexIDOf(h *hexXML) string {
@@ -631,7 +757,11 @@ type Domain struct {
 	Targets   []string // every disk and CD-ROM target, with a file or not
 	NICs      []Interface
 	USB       []USBDevice // host USB devices given to the VM
-	Shares    []Share     // host folders shared over virtiofs
+	// GPUs: one per PCI card given to the VM (host function 0 of each)
+	GPUs []PCIDevice
+	// PCIFunctions: every host address of a PCI device given to the VM, to detach
+	PCIFunctions []string
+	Shares       []Share // host folders shared over virtiofs
 	// SharedMemory: the memory backing virtiofs needs is there
 	SharedMemory bool
 	HasCDROM     bool
@@ -765,6 +895,14 @@ func ParseDomainXML(s string) (Domain, error) {
 	}
 
 	for _, h := range in.Devices.Hostdevs {
+		if h.Type == "pci" {
+			if a, ok := hostAddressOf(h.Source.Address); ok {
+				d.PCIFunctions = append(d.PCIFunctions, a)
+				if strings.HasSuffix(a, ".0") {
+					d.GPUs = append(d.GPUs, PCIDevice{Address: a})
+				}
+			}
+		}
 		if h.Type != "usb" {
 			continue
 		}

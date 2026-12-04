@@ -2,6 +2,7 @@ package libvirt
 
 import (
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -279,6 +280,9 @@ func TestUSBHostdev(t *testing.T) {
 	if len(d.USB) != 1 || d.USB[0] != (USBDevice{Vendor: "174f", Product: "244c"}) {
 		t.Errorf("USB %+v", d.USB)
 	}
+	if len(d.GPUs) != 1 || d.GPUs[0].Address != "0000:01:00.0" {
+		t.Errorf("the PCI hostdev is read as a card: %+v", d.GPUs)
+	}
 
 	if _, err := BuildUSBHostdevXML(USBDevice{Vendor: "zz", Product: "1"}); err == nil {
 		t.Error("a bad id should fail")
@@ -336,5 +340,110 @@ func TestBuildDomainXMLHasBalloonStats(t *testing.T) {
 		if n := strings.Count(got, `<controller type="pci"`); n != 1+12 || pcieRootPorts != 12 {
 			t.Errorf("%s: %d PCI controllers, pcieRootPorts %d", arch, n, pcieRootPorts)
 		}
+	}
+}
+
+func TestPCIHostdev(t *testing.T) {
+	got, err := BuildPCIHostdevXML("0000:01:00.0", 6, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	golden(t, "hostdev_pci.xml", got)
+
+	got, err = BuildPCIHostdevXML("0000:01:00.1", 6, 1, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `<hostdev mode="subsystem" type="pci" managed="no"><source><address domain="0x0000" bus="0x01" slot="0x00" function="0x1"></address></source><address type="pci" domain="0x0000" bus="0x06" slot="0x00" function="0x1"></address></hostdev>`
+	if got != want {
+		t.Errorf("function 1 carries no multifunction: %s", got)
+	}
+}
+
+func TestBuildPCIHostdevRefusesBadAddress(t *testing.T) {
+	for _, host := range []string{"", "01:00.0", "0000:01:00.8", "0000:01:00", "zzzz:01:00.0", "0000:01:00.0 "} {
+		if _, err := BuildPCIHostdevXML(host, 6, 0, false); err == nil {
+			t.Errorf("%q should fail", host)
+		}
+	}
+	if _, err := BuildPCIHostdevXML("0000:01:00.0", 0, 0, false); err == nil {
+		t.Error("guest bus 0 is the root complex")
+	}
+	if _, err := BuildPCIHostdevXML("0000:01:00.0", 6, 8, false); err == nil {
+		t.Error("function 8 does not exist")
+	}
+}
+
+func TestParsePCIHostdev(t *testing.T) {
+	d, err := ParseDomainXML(`<domain><devices>
+<hostdev mode='subsystem' type='pci' managed='no'><source><address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/></source><address type='pci' domain='0x0000' bus='0x06' slot='0x00' function='0x0' multifunction='on'/></hostdev>
+<hostdev mode='subsystem' type='pci' managed='no'><source><address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/></source><address type='pci' domain='0x0000' bus='0x06' slot='0x00' function='0x1'/></hostdev>
+</devices></domain>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.GPUs) != 1 || d.GPUs[0].Address != "0000:01:00.0" {
+		t.Errorf("GPUs %+v", d.GPUs)
+	}
+	if !slices.Equal(d.PCIFunctions, []string{"0000:01:00.0", "0000:01:00.1"}) {
+		t.Errorf("PCIFunctions %v", d.PCIFunctions)
+	}
+	if len(d.USB) != 0 {
+		t.Errorf("USB %+v", d.USB)
+	}
+}
+
+// libvirtLike is a domain as libvirt returns it: every device has its address,
+// the root ports sit on the root complex (bus 0), taken lists the ports the
+// devices occupy.
+func libvirtLike(taken ...int) string {
+	var b strings.Builder
+	b.WriteString("<domain><devices><controller type='pci' index='0' model='pcie-root'/>")
+	for i := 1; i <= pcieRootPorts; i++ {
+		fmt.Fprintf(&b, "<controller type='pci' index='%d' model='pcie-root-port'><model name='pcie-root-port'/><address type='pci' domain='0x0000' bus='0x00' slot='0x02' function='0x%x'/></controller>", i, i%8)
+	}
+	b.WriteString("<disk type='file' device='cdrom'><target dev='sda' bus='sata'/><address type='drive' controller='0' bus='0' target='0' unit='0'/></disk>")
+	for _, n := range taken {
+		fmt.Fprintf(&b, "<memballoon model='virtio'><address type='pci' domain='0x0000' bus='0x%02x' slot='0x00' function='0x0'/></memballoon>", n)
+	}
+	b.WriteString("</devices></domain>")
+	return b.String()
+}
+
+func TestFreeRootPort(t *testing.T) {
+	// as libvirt returns it: ports 1-5 and 12 taken, 11 is the highest free
+	got, err := FreeRootPort(libvirtLike(1, 2, 3, 4, 5, 12))
+	if err != nil || got != 11 {
+		t.Errorf("libvirt-style XML: port %d, %v; want 11", got, err)
+	}
+
+	// a hostdev's source address is the host's, not a guest bus
+	withHostdev := strings.Replace(libvirtLike(), "</devices>", "<hostdev mode='subsystem' type='pci'><source><address domain='0x0000' bus='0x0c' slot='0x00' function='0x0'/></source></hostdev></devices>", 1)
+	if got, err := FreeRootPort(withHostdev); err != nil || got != 12 {
+		t.Errorf("host source address counted: port %d, %v", got, err)
+	}
+
+	// the builder's XML has no addresses: libvirt will give the own devices the
+	// lowest ports, so the port returned must be outside the first five
+	built, err := BuildDomainXML(DomainSpec{
+		Name: "deadbeef", VCPUs: 1, MemoryMiB: 512, Firmware: FirmwareBIOS, DiskPath: "/DATA/VM/deadbeef.qcow2",
+		NIC: NIC{Type: NICNetwork, Source: "default"}, Arch: "x86_64",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := FreeRootPort(built); err != nil || got < 6 || got > pcieRootPorts {
+		t.Errorf("builder XML: port %d, %v", got, err)
+	}
+
+	all := make([]int, 0, pcieRootPorts)
+	for i := 1; i <= pcieRootPorts; i++ {
+		all = append(all, i)
+	}
+	if _, err := FreeRootPort(libvirtLike(all...)); err == nil {
+		t.Error("every port taken should fail")
+	}
+	if _, err := FreeRootPort("<domain><devices></devices></domain>"); err == nil {
+		t.Error("no root port at all should fail")
 	}
 }

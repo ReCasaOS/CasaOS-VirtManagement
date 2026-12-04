@@ -1,0 +1,167 @@
+package hostpci
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// fake builds a sysfs under a temp dir from path → content; a content starting
+// with "->" makes the path a symlink to the rest, a path ending in / a folder.
+func fake(t *testing.T, files map[string]string) (pci, iommu string) {
+	t.Helper()
+	root := t.TempDir()
+	for p, c := range files {
+		full := filepath.Join(root, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case len(c) > 2 && c[:2] == "->":
+			if err := os.Symlink(c[2:], full); err != nil {
+				t.Fatal(err)
+			}
+		case p[len(p)-1] == '/':
+			if err := os.MkdirAll(full, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			if err := os.WriteFile(full, []byte(c+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return filepath.Join(root, "pci"), filepath.Join(root, "iommu")
+}
+
+// nvidia is a card with its audio function, both in group 14.
+func nvidia() map[string]string {
+	return map[string]string{
+		"pci/0000:01:00.0/class":         "0x030000",
+		"pci/0000:01:00.0/vendor":        "0x10de",
+		"pci/0000:01:00.0/device":        "0x2206",
+		"pci/0000:01:00.0/driver":        "->../../../bus/pci/drivers/nvidia",
+		"pci/0000:01:00.0/iommu_group":   "->../../../kernel/iommu_groups/14",
+		"pci/0000:01:00.1/class":         "0x040300",
+		"pci/0000:01:00.1/vendor":        "0x10de",
+		"pci/0000:01:00.1/device":        "0x1aef",
+		"pci/0000:01:00.1/iommu_group":   "->../../../kernel/iommu_groups/14",
+		"iommu/14/devices/0000:01:00.0/": "",
+		"iommu/14/devices/0000:01:00.1/": "",
+	}
+}
+
+func with(m map[string]string, extra map[string]string) map[string]string {
+	for k, v := range extra {
+		m[k] = v
+	}
+	return m
+}
+
+func TestListNoSysfs(t *testing.T) {
+	cards, iommu := List(filepath.Join(t.TempDir(), "a"), filepath.Join(t.TempDir(), "b"))
+	if cards != nil || iommu {
+		t.Fatalf("got %v, %v", cards, iommu)
+	}
+}
+
+func TestListIOMMUOff(t *testing.T) {
+	pci, io := fake(t, map[string]string{
+		"pci/0000:01:00.0/class":  "0x030000",
+		"pci/0000:01:00.0/vendor": "0x10de",
+		"pci/0000:01:00.0/device": "0x2206",
+		"iommu/":                  "",
+	})
+	cards, iommu := List(pci, io)
+	if iommu || len(cards) != 1 {
+		t.Fatalf("got %v, %v", cards, iommu)
+	}
+	c := cards[0]
+	if c.Group != -1 || c.Blocker(false, 2) != "iommu_off" {
+		t.Fatalf("group %d, blocker %q", c.Group, c.Blocker(false, 2))
+	}
+	if c.Vendor != "nvidia" || c.Name != "NVIDIA GPU (10de:2206)" || c.VendorID != "10de" || c.DeviceID != "2206" {
+		t.Fatalf("got %+v", c)
+	}
+}
+
+func TestCardWithAudio(t *testing.T) {
+	pci, io := fake(t, nvidia())
+	cards, iommu := List(pci, io)
+	if !iommu || len(cards) != 1 {
+		t.Fatalf("got %v, %v", cards, iommu)
+	}
+	c := cards[0]
+	if c.Group != 14 || c.Driver != "nvidia" || c.Address != "0000:01:00.0" {
+		t.Fatalf("got %+v", c)
+	}
+	if len(c.Functions) != 2 || c.Functions[0].Address != "0000:01:00.0" ||
+		c.Functions[1].Address != "0000:01:00.1" || c.Functions[1].Class != "0x040300" {
+		t.Fatalf("functions %+v", c.Functions)
+	}
+	if len(c.Strangers) != 0 || c.Blocker(true, 2) != "" {
+		t.Fatalf("strangers %+v, blocker %q", c.Strangers, c.Blocker(true, 2))
+	}
+}
+
+func TestGroupShared(t *testing.T) {
+	pci, io := fake(t, with(nvidia(), map[string]string{
+		"pci/0000:00:14.0/class":         "0x0c0330",
+		"iommu/14/devices/0000:00:14.0/": "",
+	}))
+	c, _ := List(pci, io)
+	if len(c[0].Strangers) != 1 || c[0].Strangers[0].Address != "0000:00:14.0" {
+		t.Fatalf("strangers %+v", c[0].Strangers)
+	}
+	if got := c[0].Blocker(true, 2); got != "group_shared" {
+		t.Fatalf("blocker %q", got)
+	}
+}
+
+func TestBridgeInGroupIsNotAStranger(t *testing.T) {
+	pci, io := fake(t, with(nvidia(), map[string]string{
+		"pci/0000:00:01.0/class":         "0x060400",
+		"iommu/14/devices/0000:00:01.0/": "",
+	}))
+	c, _ := List(pci, io)
+	if len(c[0].Strangers) != 0 {
+		t.Fatalf("strangers %+v", c[0].Strangers)
+	}
+}
+
+func TestOnlyCard(t *testing.T) {
+	c := Card{Group: 14}
+	if got := c.Blocker(true, 1); got != "only_card" {
+		t.Fatalf("got %q", got)
+	}
+	if got := c.Blocker(false, 1); got != "iommu_off" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestBootDisplayAndNoDriver(t *testing.T) {
+	pci, io := fake(t, map[string]string{
+		"pci/0000:03:00.0/class":    "0x030000",
+		"pci/0000:03:00.0/vendor":   "0x1234",
+		"pci/0000:03:00.0/device":   "0x0001",
+		"pci/0000:03:00.0/boot_vga": "1",
+	})
+	c, _ := List(pci, io)
+	if !c[0].BootDisplay || c[0].Driver != "" || c[0].Vendor != "other" || c[0].Name != "GPU (1234:0001)" {
+		t.Fatalf("got %+v", c[0])
+	}
+}
+
+func TestNodeDeviceName(t *testing.T) {
+	if got := NodeDeviceName("0000:01:00.0"); got != "pci_0000_01_00_0" {
+		t.Fatal(got)
+	}
+}
+
+func TestValidAddress(t *testing.T) {
+	for s, want := range map[string]bool{"0000:01:00.0": true, "01:00.0": false, "0000:01:00.8": false, "../x": false} {
+		if ValidAddress(s) != want {
+			t.Errorf("%q: want %v", s, want)
+		}
+	}
+}

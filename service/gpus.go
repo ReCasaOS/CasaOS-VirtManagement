@@ -29,6 +29,7 @@ const (
 
 	vfioDriver = "vfio-pci"
 	notHere    = "not in this box now"
+	notHanded  = "not handed to virtual machines now; reserve it again"
 )
 
 // gpuSupported: cards are given to VMs on amd64 only for now (nothing measured on arm64).
@@ -242,13 +243,15 @@ func listGPUOwners(l *golibvirt.Libvirt, except uuid.UUID) (map[string]usbOwner,
 			continue
 		}
 
-		for _, g := range d.GPUs {
-			if _, taken := owners[g.Address]; taken {
+		// every PCI hostdev, whatever its managed: a card held by hand is not free either
+		for _, a := range d.PCIHostAddresses {
+			card := libvirt.CardOf(a)
+			if _, taken := owners[card]; taken {
 				if active, err := l.DomainIsActive(dom); err != nil || active == 0 {
 					continue
 				}
 			}
-			owners[g.Address] = usbOwner{id: uuid.UUID(dom.UUID), title: titleOf(d)}
+			owners[card] = usbOwner{id: uuid.UUID(dom.UUID), title: titleOf(d)}
 		}
 	}
 
@@ -283,14 +286,26 @@ func (s *VMs) reservedGPUs() []reservedGPU {
 	return entries
 }
 
-// changeableGPUState is the state file for a reservation or a release, which
-// refuse to overwrite a file they cannot read.
+// changeableGPUState is the state file for a reservation, which refuses to
+// overwrite a file it cannot read.
 func (s *VMs) changeableGPUState() ([]reservedGPU, error) {
 	entries, err := s.readGPUState()
 	if err != nil {
-		return nil, fmt.Errorf("%w: the reserved graphics cards file %s cannot be read (%v); nothing is changed", ErrConflict, s.gpuStateFile, err)
+		return nil, fmt.Errorf("%w: the reserved graphics cards file %s cannot be read (%v); give a card back first, which sets that file aside", ErrConflict, s.gpuStateFile, err)
 	}
 	return entries, nil
+}
+
+// setBrokenStateAside renames a state file that cannot be read to
+// <file>.broken-<unix time>, so a give-back goes on from no reservation: the
+// owner clears the situation from the dashboard.
+func (s *VMs) setBrokenStateAside(readErr error) error {
+	aside := fmt.Sprintf("%s.broken-%d", s.gpuStateFile, time.Now().Unix())
+	if err := os.Rename(s.gpuStateFile, aside); err != nil {
+		return fmt.Errorf("%w: the reserved graphics cards file %s cannot be read (%v), nor set aside: %v", ErrConflict, s.gpuStateFile, readErr, err)
+	}
+	logger.Error("the reserved graphics cards file cannot be read; it is set aside and no card is reserved any more", zap.String("aside", aside), zap.Error(readErr))
+	return nil
 }
 
 // writeGPUFiles rewrites the state file and the apps' file, each whole or not
@@ -391,8 +406,13 @@ func (s *VMs) HostGPUs() (codegen.HostGPUs, error) {
 		if uncertain {
 			g.Uncertain = ptrTo(true)
 		}
-		if pending != "" && g.Reserved && !reservedInFact(c) {
-			g.Pending = &pending
+		if g.Reserved && !reservedInFact(c) {
+			if pending == "" && !uncertain {
+				pending = notHanded
+			}
+			if pending != "" {
+				g.Pending = &pending
+			}
 		}
 		if o, ok := owners[c.Address]; ok {
 			g.VmId, g.VmTitle = &o.id, &o.title
@@ -407,9 +427,10 @@ func (s *VMs) HostGPUs() (codegen.HostGPUs, error) {
 		}
 		g := codegen.HostGPU{Address: e.Address, Vendor: "other", Name: fmt.Sprintf("GPU (%s:%s)", e.VendorID, e.DeviceID), Group: -1,
 			Functions: []codegen.HostPCIFunction{}, Strangers: []codegen.HostPCIFunction{}, Pending: ptrTo(notHere)}
+		// moved: named as the card now is, where it is now, and nothing of it to act on here
 		if i := e.movedTo(cards, entries); i >= 0 {
-			g = describe(cards[i])
-			g.Address, g.Moved = e.Address, ptrTo(true)
+			g.Vendor, g.Name = codegen.HostGPUVendor(cards[i].Vendor), cards[i].Name
+			g.Moved, g.MovedTo, g.Pending = ptrTo(true), ptrTo(cards[i].Address), nil
 		}
 		g.Reserved = true
 		if o, ok := owners[e.Address]; ok {
@@ -508,9 +529,20 @@ func (s *VMs) reserveGPU(address string) error {
 
 // callAsync runs a libvirt call on its own: it cannot be cancelled, so a caller
 // waits detachLimit at most and leaves the rest to whoever reads the channel.
-func callAsync(call func(string) error, function string) <-chan error {
+// Every call's time is logged: the real-card measurements read it.
+func callAsync(call func(string) error, what, function string) <-chan error {
 	done := make(chan error, 1)
-	go func() { done <- call(hostpci.NodeDeviceName(function)) }()
+	go func() {
+		name, start := hostpci.NodeDeviceName(function), time.Now()
+		err := call(name)
+		outcome := "done"
+		if err != nil {
+			outcome = err.Error()
+		}
+		logger.Info("libvirt answered about a graphics card's function", zap.String("call", what), zap.String("device", name),
+			zap.Duration("elapsed", time.Since(start)), zap.String("outcome", outcome))
+		done <- err
+	}()
 	return done
 }
 
@@ -553,7 +585,8 @@ func (s *VMs) detachCard(card hostpci.Card) ([]hostpci.Function, error) {
 			continue
 		}
 
-		done := callAsync(s.nodeDevs.Detach, f.Address)
+		start := time.Now()
+		done := callAsync(s.nodeDevs.Detach, "detach", f.Address)
 		select {
 		case err := <-done:
 			if err != nil {
@@ -566,6 +599,7 @@ func (s *VMs) detachCard(card hostpci.Card) ([]hostpci.Function, error) {
 			back := slices.Clone(moved)
 			go func() {
 				if err := <-done; err == nil {
+					logger.Info(fmt.Sprintf("detached late after %s; the card is given back", time.Since(start).Round(time.Millisecond)), zap.String("function", f.Address))
 					back = append([]hostpci.Function{f}, back...) // the late one first, then the ones before it
 				} else {
 					logger.Error("libvirt answered late, refusing to take a graphics card's function", zap.String("function", f.Address), zap.Error(err))
@@ -594,7 +628,7 @@ func (s *VMs) detachCard(card hostpci.Card) ([]hostpci.Function, error) {
 func (s *VMs) giveBack(card string, functions []hostpci.Function) error {
 	var errs []error
 	for i, f := range functions {
-		done := callAsync(s.nodeDevs.Reattach, f.Address)
+		done := callAsync(s.nodeDevs.Reattach, "re-attach", f.Address)
 		select {
 		case err := <-done:
 			if err != nil {
@@ -620,7 +654,7 @@ func (s *VMs) giveBack(card string, functions []hostpci.Function) error {
 // what it refuses: only from a goroutine that holds no lock.
 func (s *VMs) giveBackNow(functions []hostpci.Function) {
 	for _, f := range functions {
-		if err := s.nodeDevs.Reattach(hostpci.NodeDeviceName(f.Address)); err != nil {
+		if err := <-callAsync(s.nodeDevs.Reattach, "re-attach", f.Address); err != nil {
 			logger.Error("error when giving a graphics card's function back to the box", zap.String("function", f.Address), zap.Error(err))
 		}
 	}
@@ -631,10 +665,8 @@ func (s *VMs) releaseGPU(address string) error {
 	if err != nil {
 		return err
 	}
-	entries, err := s.changeableGPUState()
-	if err != nil {
-		return err
-	}
+	// a file that cannot be read is set aside once nothing refuses the give-back
+	entries, broken := s.readGPUState()
 
 	cards, _ := hostpci.List(s.sysPCI, s.sysIOMMU)
 	e := slices.IndexFunc(entries, func(e reservedGPU) bool { return e.Address == address })
@@ -661,6 +693,11 @@ func (s *VMs) releaseGPU(address string) error {
 		}
 		if holdsCard(state) {
 			return fmt.Errorf("%w: %s is using the card; shut it down first", ErrConflict, o.title)
+		}
+	}
+	if broken != nil {
+		if err := s.setBrokenStateAside(broken); err != nil {
+			return err
 		}
 	}
 
@@ -711,6 +748,10 @@ func (s *VMs) resumeReservations() (taken []string) {
 
 	entries := s.reservedGPUs()
 	if len(entries) == 0 {
+		// apps get every card back; a state file that cannot be read is left as it is
+		if err := writeFileAtomic(s.gpuAppsFile, nil); err != nil {
+			logger.Error("error when writing the reserved graphics cards for apps", zap.Error(err))
+		}
 		return nil
 	}
 
@@ -758,28 +799,9 @@ func (s *VMs) startAfterReservations(taken []string) {
 		return
 	}
 
-	// held across the loop, so no maintenance begins meanwhile; the order is maint.mu, then gpuMu
-	s.maint.mu.Lock()
-	defer s.maint.mu.Unlock()
-	if s.maint.state != "" {
+	stopped, ok := s.stoppedByMaintenance()
+	if !ok {
 		return
-	}
-
-	stopped := map[string]bool{}
-	data, err := os.ReadFile(maintenanceFile())
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		logger.Error("the record of the maintenance cannot be read, no VM with a graphics card is started", zap.Error(err))
-		return
-	}
-	if err == nil {
-		var record maintenanceRecord
-		if err := json.Unmarshal(data, &record); err != nil {
-			logger.Error("the record of the maintenance cannot be read, no VM with a graphics card is started", zap.Error(err))
-			return
-		}
-		for _, id := range record.Running {
-			stopped[id] = true
-		}
 	}
 
 	l, err := s.conn.Get()
@@ -807,12 +829,46 @@ func (s *VMs) startAfterReservations(taken []string) {
 		if err != nil || !slices.ContainsFunc(cardsOf(d), func(g libvirt.PCIDevice) bool { return slices.Contains(taken, g.Address) }) {
 			continue
 		}
+		// shortcut: a maintenance that begins between this look and the start finds the VM running and shuts it down with the others, as for a start the owner asks; take maint.mu around each start if that ever matters
+		if s.InMaintenance() {
+			return
+		}
 		if err := s.startDomain(l, dom, d); err != nil {
 			logger.Error("error when starting a VM with a graphics card after the host's boot", zap.String("vm", d.Name), zap.Error(err))
 			continue
 		}
 		logger.Info("started a VM with a graphics card that libvirt could not start at the host's boot", zap.String("vm", d.Name))
 	}
+}
+
+// stoppedByMaintenance is the VMs a maintenance shut down on purpose, read
+// under maint.mu, released before any start: a slow start must not hold up
+// every other start and create. false while a maintenance runs, or when its
+// record cannot be read.
+func (s *VMs) stoppedByMaintenance() (map[string]bool, bool) {
+	s.maint.mu.Lock()
+	defer s.maint.mu.Unlock()
+	if s.maint.state != "" {
+		return nil, false
+	}
+
+	stopped := map[string]bool{}
+	data, err := os.ReadFile(maintenanceFile())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		logger.Error("the record of the maintenance cannot be read, no VM with a graphics card is started", zap.Error(err))
+		return nil, false
+	}
+	if err == nil {
+		var record maintenanceRecord
+		if err := json.Unmarshal(data, &record); err != nil {
+			logger.Error("the record of the maintenance cannot be read, no VM with a graphics card is started", zap.Error(err))
+			return nil, false
+		}
+		for _, id := range record.Running {
+			stopped[id] = true
+		}
+	}
+	return stopped, true
 }
 
 // definition reads a domain's inactive XML: what its next start will run.
@@ -830,8 +886,9 @@ func readDomain(l *golibvirt.Libvirt, dom golibvirt.Domain, flags golibvirt.Doma
 }
 
 // cardsOf is the graphics cards the guards hold d to: only a VM CasaOS created
-// has them. A VM made outside it may pass through any PCI device (a network
-// card, a managed card), which it starts and pauses with as it always did.
+// has them, and only its managed="no" hostdevs (what the dashboard writes),
+// a part of a card counting as the card. A VM made outside it, or a device
+// its owner added by hand, starts and pauses as it always did.
 func cardsOf(d libvirt.Domain) []libvirt.PCIDevice {
 	if d.Metadata == nil {
 		return nil
@@ -969,14 +1026,34 @@ func (s *VMs) detachFunction(l *golibvirt.Libvirt, dom golibvirt.Domain, functio
 	return stateErr(s.gpuDevs.Detach(l, dom, device))
 }
 
+// detachFunctions takes functions out of the VM's definition in reverse
+// order, function 0 last, and stops at the first refusal: a failure halfway
+// leaves function 0, so the VM is still seen holding the card and a later
+// call can finish.
+func (s *VMs) detachFunctions(l *golibvirt.Libvirt, dom golibvirt.Domain, functions []string) error {
+	for _, f := range slices.Backward(functions) {
+		if err := s.detachFunction(l, dom, f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rollbackErr joins to err the refusal of a rollback, unprefixed: one
+// "conflict" at most in the sentence.
+func rollbackErr(err, rollback error) error {
+	if rollback == nil {
+		return err
+	}
+	return joinErrors(err, fmt.Errorf("and the card could not be taken back whole: %s", strings.TrimPrefix(rollback.Error(), ErrConflict.Error()+": ")))
+}
+
 // detachCards takes every function of the cards out of the VM's definition,
 // then reads it again: libvirt answering yes is not taken for the card gone.
 func (s *VMs) detachCards(l *golibvirt.Libvirt, dom golibvirt.Domain, d libvirt.Domain, cards []string) error {
 	for _, c := range cards {
-		for _, f := range functionsOf(d, c) {
-			if err := s.detachFunction(l, dom, f); err != nil {
-				return fmt.Errorf("take back the graphics card %s: %w", c, err)
-			}
+		if err := s.detachFunctions(l, dom, functionsOf(d, c)); err != nil {
+			return fmt.Errorf("take back the graphics card %s: %w", c, err)
 		}
 	}
 
@@ -1039,9 +1116,11 @@ func (s *VMs) SetGPUs(id uuid.UUID, wanted []codegen.GPUID) (codegen.VM, error) 
 		return codegen.VM{}, fmt.Errorf("%w: the VM is %s; turn the VM off first", ErrConflict, state)
 	}
 
+	// a card the VM holds a part of only (function 0 gone) is taken out, and given again whole when asked
+	part := func(card string) bool { return !slices.Contains(d.PCIFunctions, card) }
 	var add []hostpci.Card
 	for _, a := range want {
-		if !slices.ContainsFunc(d.GPUs, func(g libvirt.PCIDevice) bool { return g.Address == a }) {
+		if part(a) {
 			add = append(add, hostpci.Card{Address: a})
 		}
 	}
@@ -1074,9 +1153,9 @@ func (s *VMs) SetGPUs(id uuid.UUID, wanted []codegen.GPUID) (codegen.VM, error) 
 
 	// taken back first, so that a failure halfway leaves the VM with less, not more
 	var removed []string
-	for _, g := range d.GPUs {
-		if !slices.Contains(want, g.Address) {
-			removed = append(removed, g.Address)
+	for _, f := range d.PCIFunctions {
+		if card := libvirt.CardOf(f); !slices.Contains(removed, card) && (!slices.Contains(want, card) || part(card)) {
+			removed = append(removed, card)
 		}
 	}
 	if len(removed) > 0 {
@@ -1089,14 +1168,18 @@ func (s *VMs) SetGPUs(id uuid.UUID, wanted []codegen.GPUID) (codegen.VM, error) 
 	for n, c := range add {
 		if err := s.attachCard(l, dom, c); err != nil {
 			// the cards this call gave go too: the VM gets all it was asked, or none of it
+			var back error
 			for _, given := range add[:n] {
+				functions := make([]string, 0, len(given.Functions))
 				for _, f := range given.Functions {
-					if err := s.detachFunction(l, dom, f.Address); err != nil {
-						logger.Error("error when taking back a graphics card given in a call that failed", zap.String("function", f.Address), zap.Error(err))
-					}
+					functions = append(functions, f.Address)
 				}
+				back = joinErrors(back, s.detachFunctions(l, dom, functions))
 			}
-			return codegen.VM{}, err
+			if back != nil {
+				logger.Error("error when taking back a graphics card given in a call that failed", zap.Error(back))
+			}
+			return codegen.VM{}, rollbackErr(err, back)
 		}
 		logger.Info("gave a graphics card to a VM", zap.String("vm", d.Name), zap.String("card", c.Address))
 	}
@@ -1125,15 +1208,14 @@ func (s *VMs) attachCard(l *golibvirt.Libvirt, dom golibvirt.Domain, c hostpci.C
 			err = s.gpuDevs.Attach(l, dom, device)
 		}
 		if err != nil {
-			for _, back := range given {
-				if err := s.detachFunction(l, dom, back); err != nil {
-					logger.Error("error when taking back part of a graphics card that could not be given whole", zap.String("function", back), zap.Error(err))
-				}
+			back := s.detachFunctions(l, dom, given)
+			if back != nil {
+				logger.Error("error when taking back part of a graphics card that could not be given whole", zap.String("card", c.Address), zap.Error(back))
 			}
 			if libvirt.IsOperationInvalid(err) {
-				return fmt.Errorf("%w: %s", ErrConflict, err)
+				return rollbackErr(fmt.Errorf("%w: %s", ErrConflict, err), back)
 			}
-			return fmt.Errorf("give the graphics card %s: %w", c.Address, err)
+			return rollbackErr(fmt.Errorf("give the graphics card %s: %w", c.Address, err), back)
 		}
 		given = append(given, f.Address)
 	}

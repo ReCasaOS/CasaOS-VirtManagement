@@ -157,10 +157,9 @@ paths:
       - name: address
         in: path
         required: true
-        description: the card's PCI address, its display function
+        description: the card's PCI address, its display function (`0000:01:00.0`); its colons raw or encoded (`0000%3A01%3A00.0`). The service checks it, 400 when it is not a PCI address; no pattern here, as the validator would read the encoded form undecoded.
         schema:
           type: string
-          pattern: "^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]$"
           example: "0000:01:00.0"
 
     put:
@@ -2012,15 +2011,19 @@ components:
           description: the card is reserved for VMs
           type: boolean
         pending:
-          description: a reserved card the box did not hand over at start, and why
+          description: a reserved card that is not handed to VMs now, and why (`not in this box now` when it is gone; `not handed to virtual machines now; reserve it again` when it left vfio-pci)
           type: string
           example: not in this box now
         uncertain:
           description: libvirt has not answered a request to take the card yet
           type: boolean
         moved:
-          description: the card reserved at this address was another one (other vendor:device); the card here is not taken
+          description: the card reserved at this address now sits at another address of the box (`moved_to`). Listed at the old address, `reserved` true, with empty `functions` and `strangers` and no `blocker`; the card is not taken where it is now. Give it back, then reserve it at its new place.
           type: boolean
+        moved_to:
+          description: on a moved card, the address where it sits now
+          type: string
+          example: "0000:03:00.0"
         vm_id:
           description: the VM the card is given to, if any
           type: string

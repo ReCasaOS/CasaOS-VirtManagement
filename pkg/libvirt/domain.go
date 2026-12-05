@@ -621,6 +621,9 @@ type PCIDevice struct {
 	Address string // "0000:01:00.0"
 }
 
+// CardOf is the card a host function is part of: function 0 of its domain:bus:slot.
+func CardOf(function string) string { return function[:len(function)-1] + "0" }
+
 var pciHostAddress = regexp.MustCompile(`^([0-9a-f]{4}):([0-9a-f]{2}):([0-9a-f]{2})\.([0-7])$`)
 
 // BuildPCIHostdevXML writes the host function host ("0000:01:00.0") as a
@@ -776,11 +779,15 @@ type Domain struct {
 	Targets   []string // every disk and CD-ROM target, with a file or not
 	NICs      []Interface
 	USB       []USBDevice // host USB devices given to the VM
-	// GPUs: one per PCI card given to the VM (host function 0 of each)
+	// GPUs: one per card given to the VM (its host function 0), a card being
+	// a slot with a managed="no" PCI hostdev, as the dashboard writes them; a
+	// part of a card (function 1 without function 0) counts as the card
 	GPUs []PCIDevice
-	// PCIFunctions: every host address of a PCI device given to the VM, to detach
+	// PCIFunctions: the host address of every managed="no" PCI hostdev, to detach
 	PCIFunctions []string
-	Shares       []Share // host folders shared over virtiofs
+	// PCIHostAddresses: the host address of every PCI hostdev, whatever its managed
+	PCIHostAddresses []string
+	Shares           []Share // host folders shared over virtiofs
 	// SharedMemory: the memory backing virtiofs needs is there
 	SharedMemory bool
 	HasCDROM     bool
@@ -916,9 +923,13 @@ func ParseDomainXML(s string) (Domain, error) {
 	for _, h := range in.Devices.Hostdevs {
 		if h.Type == "pci" {
 			if a, ok := hostAddressOf(h.Source.Address); ok {
-				d.PCIFunctions = append(d.PCIFunctions, a)
-				if strings.HasSuffix(a, ".0") {
-					d.GPUs = append(d.GPUs, PCIDevice{Address: a})
+				d.PCIHostAddresses = append(d.PCIHostAddresses, a)
+				// a card is what the dashboard writes, managed="no"; another hostdev is the owner's own
+				if h.Managed == "no" {
+					d.PCIFunctions = append(d.PCIFunctions, a)
+					if card := CardOf(a); !slices.ContainsFunc(d.GPUs, func(g PCIDevice) bool { return g.Address == card }) {
+						d.GPUs = append(d.GPUs, PCIDevice{Address: card})
+					}
 				}
 			}
 		}

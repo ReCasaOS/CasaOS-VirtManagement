@@ -45,3 +45,5 @@ jobs:
         run: |
           go test -c -race -o service.test ./service
           sudo VIRT_TEST_LIBVIRT_URI=test:///default ./service.test -test.v -test.run '^TestDriver'
+          go test -c -race -o v2.test ./route/v2
+          sudo VIRT_TEST_LIBVIRT_URI=test:///default ./v2.test -test.v -test.run '^TestDriver'

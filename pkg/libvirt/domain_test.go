@@ -280,8 +280,9 @@ func TestUSBHostdev(t *testing.T) {
 	if len(d.USB) != 1 || d.USB[0] != (USBDevice{Vendor: "174f", Product: "244c"}) {
 		t.Errorf("USB %+v", d.USB)
 	}
-	if len(d.GPUs) != 1 || d.GPUs[0].Address != "0000:01:00.0" {
-		t.Errorf("the PCI hostdev is read as a card: %+v", d.GPUs)
+	// no managed="no": the owner's own device, not a card, but held all the same
+	if len(d.GPUs) != 0 || len(d.PCIFunctions) != 0 || !slices.Equal(d.PCIHostAddresses, []string{"0000:01:00.0"}) {
+		t.Errorf("GPUs %+v, functions %v, host addresses %v", d.GPUs, d.PCIFunctions, d.PCIHostAddresses)
 	}
 
 	if _, err := BuildUSBHostdevXML(USBDevice{Vendor: "zz", Product: "1"}); err == nil {
@@ -390,6 +391,29 @@ func TestParsePCIHostdev(t *testing.T) {
 	}
 	if len(d.USB) != 0 {
 		t.Errorf("USB %+v", d.USB)
+	}
+}
+
+// Two cards, one of them a part only (function 1), and a device the owner
+// added by hand (managed="yes"): two cards, the hand-added device only held.
+func TestParseTwoCardsAndAHandAddedDevice(t *testing.T) {
+	d, err := ParseDomainXML(`<domain><devices>
+<hostdev mode='subsystem' type='pci' managed='no'><source><address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/></source></hostdev>
+<hostdev mode='subsystem' type='pci' managed='no'><source><address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/></source></hostdev>
+<hostdev mode='subsystem' type='pci' managed='no'><source><address domain='0x0000' bus='0x02' slot='0x00' function='0x1'/></source></hostdev>
+<hostdev mode='subsystem' type='pci' managed='yes'><source><address domain='0x0000' bus='0x03' slot='0x00' function='0x0'/></source></hostdev>
+</devices></domain>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.GPUs) != 2 || d.GPUs[0].Address != "0000:01:00.0" || d.GPUs[1].Address != "0000:02:00.0" {
+		t.Errorf("GPUs %+v", d.GPUs)
+	}
+	if !slices.Equal(d.PCIFunctions, []string{"0000:01:00.0", "0000:01:00.1", "0000:02:00.1"}) {
+		t.Errorf("PCIFunctions %v", d.PCIFunctions)
+	}
+	if !slices.Equal(d.PCIHostAddresses, []string{"0000:01:00.0", "0000:01:00.1", "0000:02:00.1", "0000:03:00.0"}) {
+		t.Errorf("PCIHostAddresses %v", d.PCIHostAddresses)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -16,19 +17,20 @@ import (
 )
 
 // The GPU routes are wired: no PUT reaches a card, as the service reads this
-// machine's own /sys here and libvirt is not there.
+// machine's own /sys here and libvirt is not there. The address is taken with
+// its colons raw or encoded, as the dashboard may send it.
 func TestGPURoutes(t *testing.T) {
 	logger.LogInitConsoleOnly()
-	runtime := t.TempDir()
+	dir := t.TempDir()
 	previous := config.CommonInfo.RuntimePath
-	config.CommonInfo.RuntimePath = runtime
+	config.CommonInfo.RuntimePath = dir
 	t.Cleanup(func() { config.CommonInfo.RuntimePath = previous })
-	if err := os.WriteFile(filepath.Join(runtime, external.InternalSecretFilename), []byte("s3cret"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, external.InternalSecretFilename), []byte("s3cret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	conn := libvirt.New(nil, "")
-	vms := service.NewVMs(t.Context(), conn, service.NewEvents(runtime), libvirt.NetworkSpec{}, nil)
+	vms := service.NewVMs(t.Context(), conn, service.NewEvents(dir), libvirt.NetworkSpec{}, nil)
 	router := InitV2Router(conn, vms, nil)
 
 	send := func(method, path, body string) *httptest.ResponseRecorder {
@@ -44,15 +46,22 @@ func TestGPURoutes(t *testing.T) {
 	if r := send(http.MethodGet, "/host/gpus", ""); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `"supported"`) {
 		t.Fatalf("GET /host/gpus: %d %s", r.Code, r.Body)
 	}
+	// a valid address reaches the service, where giving a card back needs libvirt;
+	// off amd64 the service refuses first (supported false), so both forms read 400 there
+	reached := http.StatusServiceUnavailable
+	if runtime.GOARCH != "amd64" {
+		reached = http.StatusBadRequest
+	}
 	for _, c := range []struct {
 		path, body string
 		status     int
 	}{
 		{"/host/gpus/0000:01:00", `{"reserved":true}`, http.StatusBadRequest},
+		{"/host/gpus/0000%3A01%3A00", `{"reserved":false}`, http.StatusBadRequest},
 		{"/host/gpus/x", `{"reserved":false}`, http.StatusBadRequest},
 		{"/host/gpus/0000:01:00.0", `{}`, http.StatusBadRequest},
-		// reached the service: giving a card back needs libvirt
-		{"/host/gpus/0000:01:00.0", `{"reserved":false}`, http.StatusServiceUnavailable},
+		{"/host/gpus/0000:01:00.0", `{"reserved":false}`, reached},
+		{"/host/gpus/0000%3A01%3A00.0", `{"reserved":false}`, reached},
 	} {
 		if r := send(http.MethodPut, c.path, c.body); r.Code != c.status {
 			t.Errorf("PUT %s %s: %d %s, want %d", c.path, c.body, r.Code, r.Body, c.status)

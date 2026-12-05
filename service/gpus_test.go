@@ -187,10 +187,10 @@ type configDouble struct {
 // hostOf is the host address of a hostdev's XML.
 func hostOf(hostdev string) string {
 	d, err := libvirt.ParseDomainXML("<domain><devices>" + hostdev + "</devices></domain>")
-	if err != nil || len(d.PCIFunctions) == 0 {
+	if err != nil || len(d.PCIHostAddresses) == 0 {
 		return ""
 	}
-	return d.PCIFunctions[0]
+	return d.PCIHostAddresses[0]
 }
 
 func (c *configDouble) change(l *golibvirt.Libvirt, dom golibvirt.Domain, call string, edit func(string) (string, error)) error {
@@ -446,6 +446,10 @@ func TestReserveTimeout(t *testing.T) {
 	// libvirt answers at last, taking the function: every function goes back, the late one first
 	unblock()
 	waitSettled(t, s, nvidiaCard)
+	if got := logs.String(); !regexp.MustCompile(`detached late after \S+; the card is given back`).MatchString(got) ||
+		!regexp.MustCompile(`libvirt answered about a graphics card's function.*detach.*pci_0000_01_00_1.*elapsed`).MatchString(got) {
+		t.Fatalf("the late detach and the calls' times are not logged:\n%s", got)
+	}
 	want := []string{"detach pci_0000_01_00_0", "detach pci_0000_01_00_1", "reattach pci_0000_01_00_1", "reattach pci_0000_01_00_0"}
 	if !slices.Equal(d.recorded(), want) {
 		t.Fatalf("calls %v, want %v", d.recorded(), want)
@@ -563,7 +567,8 @@ func TestResumeMovedAndAbsent(t *testing.T) {
 		t.Fatalf("calls %v, want %v", d.recorded(), want)
 	}
 	gpus := hostGPUs(t, s)
-	if c := cardOf(t, gpus, movedFrom); !c.Reserved || c.Moved == nil || !*c.Moved || c.Pending != nil || c.Name != "NVIDIA GPU (10de:2206)" {
+	if c := cardOf(t, gpus, movedFrom); !c.Reserved || c.Moved == nil || !*c.Moved || c.MovedTo == nil || *c.MovedTo != nvidiaCard || c.Pending != nil ||
+		c.Name != "NVIDIA GPU (10de:2206)" || len(c.Functions) != 0 || len(c.Strangers) != 0 || c.Blocker != nil {
 		t.Fatalf("moved: %+v", c)
 	}
 	if c := cardOf(t, gpus, nvidiaCard); c.Reserved {
@@ -603,12 +608,78 @@ func TestResumeBrokenStateFile(t *testing.T) {
 		}
 	}
 
-	// a file that cannot be read is not overwritten
-	if _, err := s.ReserveGPU(nvidiaCard, true); !errors.Is(err, ErrConflict) {
+	// apps get every card back, the broken file stays as it is
+	if got := readFile(t, s.gpuAppsFile); got != "" {
+		t.Fatalf("apps file %q", got)
+	}
+
+	// a file that cannot be read is not overwritten by a reservation
+	if _, err := s.ReserveGPU(nvidiaCard, true); !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "give a card back first") {
 		t.Fatalf("reserve over a broken file: %v", err)
 	}
 	if got := readFile(t, s.gpuStateFile); got != "{not json" || len(d.recorded()) != 0 {
 		t.Fatalf("file %q, calls %v", got, d.recorded())
+	}
+}
+
+// Resume rewrites the apps file when no card is reserved: a card it still lists is not kept from apps.
+func TestResumeNoEntryEmptiesAppsFile(t *testing.T) {
+	s, _ := gpuVMs(t, twoCards(), nil)
+	writeState(t, s)
+	if err := os.WriteFile(s.gpuAppsFile, []byte(nvidiaCard+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.ResumeReservations()
+	if got := readFile(t, s.gpuAppsFile); got != "" {
+		t.Fatalf("apps file %q", got)
+	}
+}
+
+// A give-back over a broken state file sets it aside and goes on from no reservation.
+func TestDriverReleaseSetsBrokenFileAside(t *testing.T) {
+	s, d := reservedTwoCards(t, testDriverConn(t))
+	if err := os.WriteFile(s.gpuStateFile, []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.ReserveGPU(nvidiaCard, false); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"reattach pci_0000_01_00_0", "reattach pci_0000_01_00_1"}; !slices.Equal(d.recorded(), want) {
+		t.Fatalf("calls %v, want %v", d.recorded(), want)
+	}
+	aside, _ := filepath.Glob(s.gpuStateFile + ".broken-*")
+	if len(aside) != 1 || readFile(t, aside[0]) != "{not json" {
+		t.Fatalf("set aside: %v", aside)
+	}
+	if got, err := s.readGPUState(); err != nil || len(got) != 0 {
+		t.Fatalf("state %v %v", got, err)
+	}
+	if got := readFile(t, s.gpuAppsFile); got != "" {
+		t.Fatalf("apps file %q", got)
+	}
+	// and the owner can reserve again
+	if _, err := s.ReserveGPU(nvidiaCard, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A reserved card that left vfio-pci says so, and a reservation takes it again.
+func TestReservedCardOffVFIOIsPending(t *testing.T) {
+	s, d := gpuVMs(t, twoCards(), nil) // both functions on their host drivers
+	writeEntries(t, s, reservedGPU{Address: nvidiaCard, VendorID: "10de", DeviceID: "2206"})
+
+	if c := cardOf(t, hostGPUs(t, s), nvidiaCard); !c.Reserved || c.Pending == nil || *c.Pending != "not handed to virtual machines now; reserve it again" {
+		t.Fatalf("listed as %+v", c)
+	}
+	if _, err := s.ReserveGPU(nvidiaCard, true); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"detach pci_0000_01_00_0", "detach pci_0000_01_00_1"}; !slices.Equal(d.recorded(), want) {
+		t.Fatalf("calls %v, want %v", d.recorded(), want)
+	}
+	if c := cardOf(t, hostGPUs(t, s), nvidiaCard); !c.Reserved || c.Pending != nil {
+		t.Fatalf("after the reservation: %+v", c)
 	}
 }
 
@@ -1000,12 +1071,12 @@ func TestDriverSetGPUsAttachesAndDetachesEveryFunction(t *testing.T) {
 		t.Fatalf("the second card shares the first one's port: %s", hostdevs[2])
 	}
 
-	// taken back: every function of the card, before anything is added
+	// taken back: every function of the card, function 0 last, before anything is added
 	c.calls = nil
 	if _, err := s.SetGPUs(id, gpuIDs(amdCard)); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"detach 0000:01:00.0", "detach 0000:01:00.1"}; !slices.Equal(c.calls, want) {
+	if want := []string{"detach 0000:01:00.1", "detach 0000:01:00.0"}; !slices.Equal(c.calls, want) {
 		t.Fatalf("calls %v, want %v", c.calls, want)
 	}
 	if got := hostdevsOf(t, s, dom); len(got) != 1 || hostOf(got[0]) != amdCard {
@@ -1280,5 +1351,192 @@ func TestDriverReleaseTimeoutSaysTakeBack(t *testing.T) {
 		if got := driverOf(t, s, f); got != "host" {
 			t.Fatalf("%s is on %s", f, got)
 		}
+	}
+}
+
+// A device the owner added by hand (managed="yes") to a VM CasaOS created is
+// not a graphics card: the VM starts, pauses and comes back after a
+// maintenance, lists no card, and keeps the device when its cards are set.
+// Held by hand, a card still blocks giving it away.
+func TestDriverHandAddedDeviceIsNotACard(t *testing.T) {
+	s, _ := reservedThreeCards(t)
+	oldStats, oldBoot := config.StatsInfo.Path, bootID
+	config.StatsInfo.Path, bootID = t.TempDir(), func() string { return "boot-2" }
+	t.Cleanup(func() { config.StatsInfo.Path, bootID = oldStats, oldBoot })
+	dom, id := gpuDomain(t, s, testVM{name: "gpu5-hand", managed: true, uefi: true, ports: 4, functions: []string{"0000:03:00.0"}, hostdevManaged: true})
+
+	vm, err := s.ChangeState(id, codegen.Start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.Gpus == nil || len(*vm.Gpus) != 0 {
+		t.Fatalf("gpus %+v", vm.Gpus)
+	}
+	for _, action := range []codegen.VMAction{codegen.Pause, codegen.Resume, codegen.ForceOff} {
+		if _, err := s.ChangeState(id, action); err != nil {
+			t.Fatalf("%s: %v", action, err)
+		}
+	}
+	if err := writeRecord(maintenanceRecord{Running: []string{id.String()}, Boot: "boot-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ResumeMaintenance(); err != nil {
+		t.Fatal(err)
+	}
+	if got := stateOf(t, s, id); got != libvirt.StateRunning {
+		t.Fatalf("after the maintenance the VM is %s", got)
+	}
+	if _, err := s.ChangeState(id, codegen.ForceOff); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.SetGPUs(id, gpuIDs()); err != nil {
+		t.Fatal(err)
+	}
+	if got := hostdevsOf(t, s, dom); len(got) != 1 || hostOf(got[0]) != "0000:03:00.0" {
+		t.Fatalf("the hand-added device is gone: %v", got)
+	}
+
+	// a reserved card held by hand in another VM that runs: not given back, not given to another VM
+	gpuDomain(t, s, testVM{name: "gpu5-hand-card", managed: true, uefi: true, ports: 4, functions: nvidiaFunctions, hostdevManaged: true, run: true})
+	if _, err := s.ReserveGPU(nvidiaCard, false); !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "gpu5-hand-card") {
+		t.Fatalf("give-back of a card held by hand: %v", err)
+	}
+	if _, err := s.SetGPUs(id, gpuIDs(nvidiaCard)); !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "gpu5-hand-card") {
+		t.Fatalf("a card held by hand given to another VM: %v", err)
+	}
+}
+
+// The boot catch-up does not hold the maintenance lock while it starts a VM:
+// another VM starts meanwhile.
+func TestDriverCatchUpDoesNotHoldStarts(t *testing.T) {
+	s, _ := reservedTwoCards(t, testDriverConn(t))
+	oldStats := config.StatsInfo.Path
+	config.StatsInfo.Path = t.TempDir()
+	t.Cleanup(func() { config.StatsInfo.Path = oldStats })
+	_, auto := gpuDomain(t, s, testVM{name: "gpu5-catchup", managed: true, uefi: true, ports: 4, functions: nvidiaFunctions, autostart: true})
+	_, plain := gpuDomain(t, s, testVM{name: "gpu5-plain", managed: true, uefi: true, ports: 4})
+
+	// gpuMu held here: the catch-up's start of the VM with a card waits, as a slow start would
+	s.gpuMu.Lock()
+	done := make(chan struct{})
+	go func() { s.startAfterReservations([]string{nvidiaCard}); close(done) }()
+	time.Sleep(300 * time.Millisecond) // the catch-up reaches its start
+
+	started := make(chan error, 1)
+	go func() { _, err := s.ChangeState(plain, codegen.Start); started <- err }()
+	select {
+	case err := <-started:
+		s.gpuMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		s.gpuMu.Unlock()
+		t.Fatal("a start without a card waits for the catch-up")
+	}
+
+	<-done
+	for _, id := range []uuid.UUID{auto, plain} {
+		if got := stateOf(t, s, id); got != libvirt.StateRunning {
+			t.Fatalf("%s is %s", id, got)
+		}
+	}
+}
+
+// A VM left with a part of a card (function 1, its function 0 gone) holds the
+// card: it lists it, does not start while it is not reserved, and setting its
+// cards takes the leftover out.
+func TestDriverPartOfACard(t *testing.T) {
+	s, _ := gpuVMs(t, twoCards(), testDriverConn(t)) // not reserved
+	dom, id := gpuDomain(t, s, testVM{name: "gpu5-part", managed: true, uefi: true, ports: 4, functions: []string{"0000:01:00.1"}})
+
+	vm, err := s.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.Gpus == nil || len(*vm.Gpus) != 1 || (*vm.Gpus)[0].Address != nvidiaCard {
+		t.Fatalf("gpus %+v", vm.Gpus)
+	}
+	if _, err := s.ChangeState(id, codegen.Start); !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "not reserved") {
+		t.Fatalf("start: %v", err)
+	}
+	if _, err := s.SetGPUs(id, gpuIDs()); err != nil {
+		t.Fatal(err)
+	}
+	if got := hostdevsOf(t, s, dom); len(got) != 0 {
+		t.Fatalf("the leftover stays: %v", got)
+	}
+}
+
+// Asked for a card it holds a part of, the VM gets it whole.
+func TestDriverPartOfACardGivenWhole(t *testing.T) {
+	s, c := reservedThreeCards(t)
+	dom, id := gpuDomain(t, s, testVM{name: "gpu5-part-whole", managed: true, uefi: true, ports: 4, functions: []string{"0000:01:00.1"}})
+
+	if _, err := s.SetGPUs(id, gpuIDs(nvidiaCard)); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"detach 0000:01:00.1", "attach 0000:01:00.0", "attach 0000:01:00.1"}; !slices.Equal(c.calls, want) {
+		t.Fatalf("calls %v, want %v", c.calls, want)
+	}
+	got := hostdevsOf(t, s, dom)
+	if len(got) != 2 || hostOf(got[0]) != nvidiaCard || hostOf(got[1]) != "0000:01:00.1" {
+		t.Fatalf("hostdevs %v", got)
+	}
+}
+
+// A take-back that fails halfway leaves function 0: the VM still holds the
+// card, and the next call finishes it.
+func TestDriverTakeBackFailsHalfway(t *testing.T) {
+	s, c := reservedThreeCards(t)
+	dom, id := gpuDomain(t, s, testVM{name: "gpu5-halfway", managed: true, uefi: true, ports: 4, functions: nvidiaFunctions})
+
+	c.fail = map[string]error{"detach 0000:01:00.0": errors.New("stuck")}
+	if _, err := s.SetGPUs(id, gpuIDs()); err == nil || !strings.Contains(err.Error(), "stuck") {
+		t.Fatalf("err %v", err)
+	}
+	if got := hostdevsOf(t, s, dom); len(got) != 1 || hostOf(got[0]) != nvidiaCard {
+		t.Fatalf("hostdevs %v", got)
+	}
+	if vm, err := s.Get(id); err != nil || len(*vm.Gpus) != 1 || (*vm.Gpus)[0].Address != nvidiaCard {
+		t.Fatalf("the VM no longer holds the card: %+v %v", vm.Gpus, err)
+	}
+
+	c.fail = nil
+	if _, err := s.SetGPUs(id, gpuIDs()); err != nil {
+		t.Fatal(err)
+	}
+	if got := hostdevsOf(t, s, dom); len(got) != 0 {
+		t.Fatalf("hostdevs %v", got)
+	}
+}
+
+// A rollback that fails is in the answer, not only in the log.
+func TestDriverFailedRollbackIsAnswered(t *testing.T) {
+	s, c := reservedThreeCards(t)
+	dom, id := gpuDomain(t, s, testVM{name: "gpu5-rollback", managed: true, uefi: true, ports: 4})
+
+	c.fail = map[string]error{"attach 0000:01:00.1": errors.New("refused"), "detach 0000:01:00.0": errors.New("stuck")}
+	_, err := s.SetGPUs(id, gpuIDs(nvidiaCard))
+	if err == nil || !strings.Contains(err.Error(), "refused") || !strings.Contains(err.Error(), "could not be taken back whole: stuck") || strings.Contains(err.Error(), "\n") {
+		t.Fatalf("err %v", err)
+	}
+	if got := hostdevsOf(t, s, dom); len(got) != 1 || hostOf(got[0]) != nvidiaCard {
+		t.Fatalf("hostdevs %v", got)
+	}
+
+	// the second card of a call refused, the first one's take-back too
+	c.fail = map[string]error{"detach 0000:01:00.0": errors.New("stuck")}
+	if _, err := s.SetGPUs(id, gpuIDs()); err == nil {
+		t.Fatal("the leftover went with a failing detach")
+	}
+	c.fail = nil
+	if _, err := s.SetGPUs(id, gpuIDs()); err != nil {
+		t.Fatal(err)
+	}
+	c.fail = map[string]error{"attach " + amdCard: errors.New("refused"), "detach 0000:01:00.0": errors.New("stuck")}
+	if _, err := s.SetGPUs(id, gpuIDs(nvidiaCard, amdCard)); err == nil || !strings.Contains(err.Error(), "refused") || !strings.Contains(err.Error(), "stuck") {
+		t.Fatalf("err %v", err)
 	}
 }

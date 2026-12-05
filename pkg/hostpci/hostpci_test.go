@@ -19,7 +19,7 @@ func fake(t *testing.T, files map[string]string) (pci, iommu string) {
 		switch {
 		case len(c) > 2 && c[:2] == "->":
 			if err := os.Symlink(c[2:], full); err != nil {
-				t.Fatal(err)
+				t.Skipf("no symlinks here: %v", err)
 			}
 		case p[len(p)-1] == '/':
 			if err := os.MkdirAll(full, 0o755); err != nil {
@@ -196,5 +196,44 @@ func TestSiblingFunctionInOtherGroup(t *testing.T) {
 func TestUnknownGroupBlocks(t *testing.T) {
 	if got := (Card{Group: -1}).Blocker(true, 2); got != "iommu_off" {
 		t.Fatal(got)
+	}
+}
+
+// A second display-class function of a card is a function of it, not a card.
+func TestSecondDisplayFunctionIsNotACard(t *testing.T) {
+	m := nvidia()
+	m["pci/0000:01:00.1/class"] = "0x030200"
+	pci, io := fake(t, m)
+	cards, _ := List(pci, io)
+	if len(cards) != 1 || cards[0].Address != "0000:01:00.0" || len(cards[0].Functions) != 2 {
+		t.Fatalf("got %+v", cards)
+	}
+}
+
+// A device in the groups of two functions of the card is one stranger.
+func TestStrangerCountedOnce(t *testing.T) {
+	m := with(nvidia(), map[string]string{
+		"pci/0000:01:00.1/iommu_group":   "->../../../kernel/iommu_groups/15",
+		"pci/0000:00:14.0/class":         "0x0c0330",
+		"iommu/14/devices/0000:00:14.0/": "",
+		"iommu/15/devices/0000:01:00.1/": "",
+		"iommu/15/devices/0000:00:14.0/": "",
+	})
+	delete(m, "iommu/14/devices/0000:01:00.1/")
+	pci, io := fake(t, m)
+	c, _ := List(pci, io)
+	if len(c[0].Strangers) != 1 || c[0].Strangers[0].Address != "0000:00:14.0" {
+		t.Fatalf("strangers %+v", c[0].Strangers)
+	}
+}
+
+// A sibling function without a group link leaves the isolation unknown.
+func TestSiblingWithoutGroupLink(t *testing.T) {
+	m := nvidia()
+	delete(m, "pci/0000:01:00.1/iommu_group")
+	pci, io := fake(t, m)
+	c, iommu := List(pci, io)
+	if !iommu || c[0].Group != -1 || c[0].Blocker(true, 2) != "iommu_off" {
+		t.Fatalf("got %+v", c[0])
 	}
 }

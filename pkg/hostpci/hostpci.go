@@ -77,7 +77,9 @@ func List(sysPCI, sysIOMMU string) (cards []Card, iommu bool) {
 	devs, _ := os.ReadDir(sysPCI) // sorted by address
 	for _, d := range devs {
 		dir := filepath.Join(sysPCI, d.Name())
-		if !strings.HasPrefix(read(dir, "class"), "0x03") {
+		// one card per domain:bus:slot: a second display function (sorted after the first) is a function of it
+		slot := d.Name()[:len(d.Name())-1]
+		if !strings.HasPrefix(read(dir, "class"), "0x03") || (len(cards) > 0 && strings.HasPrefix(cards[len(cards)-1].Address, slot)) {
 			continue
 		}
 
@@ -100,7 +102,6 @@ func List(sysPCI, sysIOMMU string) (cards []Card, iommu bool) {
 		}
 
 		// the card's own function first, then its siblings in address order
-		slot := d.Name()[:len(d.Name())-1]
 		c.Functions = append(c.Functions, function(sysPCI, d.Name()))
 		for _, o := range devs {
 			if o.Name() != d.Name() && strings.HasPrefix(o.Name(), slot) {

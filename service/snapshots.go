@@ -104,7 +104,7 @@ func (s *VMs) CreateSnapshot(id uuid.UUID, name string) (codegen.VM, error) {
 
 	live := state == libvirt.StateRunning || state == libvirt.StatePaused
 	// pause and resume with a card are not measured yet: refused before any freeze or pause
-	if live && len(d.GPUs) > 0 {
+	if live && len(cardsOf(d)) > 0 {
 		return codegen.VM{}, errGPUOff
 	}
 

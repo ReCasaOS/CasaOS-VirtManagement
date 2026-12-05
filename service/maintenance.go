@@ -298,9 +298,8 @@ func (s *VMs) ResumeMaintenance() ([]string, error) {
 		case err != nil:
 		case golibvirt.DomainState(state) == golibvirt.DomainShutoff:
 			var d libvirt.Domain
-			if d, err = definition(l, dom); err == nil {
-				err = s.startDomain(l, dom, d)
-			}
+			d, err = definition(l, dom)
+			err = s.startDefined(l, dom, d, err)
 		case sameBoot && since < maintenanceSettle:
 			left = append(left, text)
 			continue

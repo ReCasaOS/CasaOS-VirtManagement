@@ -179,8 +179,9 @@ func gpuVMs(t *testing.T, files map[string]string, conn *libvirt.Conn) (*VMs, *n
 // the hostdev added or taken out, and records the calls ("attach
 // 0000:01:00.0"). fail is keyed by call.
 type configDouble struct {
-	calls []string
-	fail  map[string]error
+	calls  []string
+	fail   map[string]error
+	silent bool // a detach answers yes and changes nothing
 }
 
 // hostOf is the host address of a hostdev's XML.
@@ -219,6 +220,9 @@ var hostdevRE = regexp.MustCompile(`(?s)<hostdev\b.*?</hostdev>`)
 func (c *configDouble) Detach(l *golibvirt.Libvirt, dom golibvirt.Domain, device string) error {
 	host := hostOf(device)
 	return c.change(l, dom, "detach "+host, func(desc string) (string, error) {
+		if c.silent {
+			return desc, nil
+		}
 		found := false
 		desc = hostdevRE.ReplaceAllStringFunc(desc, func(h string) string {
 			if !found && hostOf(h) == host {
@@ -777,6 +781,8 @@ type testVM struct {
 	ports          int      // PCIe root ports
 	functions      []string // host PCI functions given to it, on the first port
 	run, autostart bool
+	pause          bool // run, then paused
+	hostdevManaged bool // managed="yes", as a VM made outside CasaOS may have
 }
 
 // gpuDomain defines v on the test driver, removed when the test ends.
@@ -807,6 +813,9 @@ func gpuDomain(t *testing.T, s *VMs, v testVM) (golibvirt.Domain, uuid.UUID) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if v.hostdevManaged {
+			x = strings.Replace(x, `managed="no"`, `managed="yes"`, 1)
+		}
 		b.WriteString(x)
 	}
 	b.WriteString(`</devices></domain>`)
@@ -824,8 +833,13 @@ func gpuDomain(t *testing.T, s *VMs, v testVM) (golibvirt.Domain, uuid.UUID) {
 			t.Fatal(err)
 		}
 	}
-	if v.run {
+	if v.run || v.pause {
 		if err := l.DomainCreate(dom); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if v.pause {
+		if err := l.DomainSuspend(dom); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -895,6 +909,7 @@ func TestDriverSetGPUsRefusals(t *testing.T) {
 	t.Cleanup(func() { s.setCreating(creating.String(), false) })
 	_, foreign := gpuDomain(t, s, testVM{name: "gpu4-foreign", uefi: true, ports: 4})
 	_, running := gpuDomain(t, s, testVM{name: "gpu4-running", managed: true, uefi: true, ports: 4, run: true})
+	_, paused := gpuDomain(t, s, testVM{name: "gpu4-paused", managed: true, uefi: true, ports: 4, pause: true})
 	_, bios := gpuDomain(t, s, testVM{name: "gpu4-bios", managed: true, ports: 4})
 	_, full := gpuDomain(t, s, testVM{name: "gpu4-full", managed: true, uefi: true})
 
@@ -908,6 +923,7 @@ func TestDriverSetGPUsRefusals(t *testing.T) {
 		{"being created", creating, gpuIDs(nvidiaCard), ErrConflict, "the VM is still being created"},
 		{"not managed", foreign, gpuIDs(nvidiaCard), ErrConflict, "CasaOS did not create this VM"},
 		{"running", running, gpuIDs(nvidiaCard), ErrConflict, "turn the VM off first"},
+		{"paused", paused, gpuIDs(nvidiaCard), ErrConflict, "the VM is paused; turn the VM off first"},
 		{"BIOS", bios, gpuIDs(nvidiaCard), ErrConflict, "a graphics card needs a UEFI VM"},
 		{"not an address", off, gpuIDs("0000:01:00"), ErrInvalid, "is not a PCI address"},
 		{"no such card", off, gpuIDs("0000:09:00.0"), ErrInvalid, "no graphics card at 0000:09:00.0"},
@@ -1012,6 +1028,93 @@ func TestDriverSetGPUsAttachesAndDetachesEveryFunction(t *testing.T) {
 	if len(*vm.Gpus) != 0 || len(hostdevsOf(t, s, dom)) != 0 {
 		t.Fatalf("gpus %+v", vm.Gpus)
 	}
+
+	// the second card of a call refused: the first one given in it goes too
+	c.fail = map[string]error{"attach " + amdCard: errors.New("refused")}
+	if _, err := s.SetGPUs(id, gpuIDs(nvidiaCard, amdCard)); err == nil {
+		t.Fatal("no error")
+	}
+	if got := hostdevsOf(t, s, dom); len(got) != 0 {
+		t.Fatalf("a card of a failed call is left: %v", got)
+	}
+
+	// libvirt says yes to a detach and the card is still there: not a success
+	c.fail = nil
+	if _, err := s.SetGPUs(id, gpuIDs(amdCard)); err != nil {
+		t.Fatal(err)
+	}
+	c.silent = true
+	if _, err := s.SetGPUs(id, gpuIDs()); !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "could not be taken out of the VM") {
+		t.Fatalf("a detach that changed nothing: %v", err)
+	}
+}
+
+func TestHoldsCard(t *testing.T) {
+	for state, holds := range map[string]bool{
+		libvirt.StateShutOff: false, libvirt.StateRunning: true, libvirt.StatePaused: true, libvirt.StateShuttingDown: true,
+		libvirt.StateCrashed: true, libvirt.StateSuspended: true, libvirt.StateUnknown: true,
+	} {
+		if holdsCard(state) != holds {
+			t.Errorf("%s holds the card: %v, want %v", state, !holds, holds)
+		}
+	}
+}
+
+// A VM CasaOS did not create may pass through any PCI device: it starts,
+// pauses and comes back after a maintenance as before, and lists no card.
+func TestDriverOutsideVMKeepsItsPassthrough(t *testing.T) {
+	s, _ := gpuVMs(t, twoCards(), testDriverConn(t))
+	oldStats, oldBoot := config.StatsInfo.Path, bootID
+	config.StatsInfo.Path, bootID = t.TempDir(), func() string { return "boot-2" }
+	t.Cleanup(func() { config.StatsInfo.Path, bootID = oldStats, oldBoot })
+	_, id := gpuDomain(t, s, testVM{name: "gpu4-outside", uefi: true, ports: 4, functions: []string{"0000:03:00.0"}, hostdevManaged: true})
+
+	vm, err := s.ChangeState(id, codegen.Start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.Gpus == nil || len(*vm.Gpus) != 0 {
+		t.Fatalf("gpus %+v", vm.Gpus)
+	}
+	for _, action := range []codegen.VMAction{codegen.Pause, codegen.Resume, codegen.ForceOff} {
+		if _, err := s.ChangeState(id, action); err != nil {
+			t.Fatalf("%s: %v", action, err)
+		}
+	}
+
+	if err := writeRecord(maintenanceRecord{Running: []string{id.String()}, Boot: "boot-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ResumeMaintenance(); err != nil {
+		t.Fatal(err)
+	}
+	if got := stateOf(t, s, id); got != libvirt.StateRunning {
+		t.Fatalf("after the maintenance the VM is %s", got)
+	}
+}
+
+// A definition that cannot be read starts the VM as before the cards existed.
+func TestDriverStartWithoutDefinition(t *testing.T) {
+	s, _ := gpuVMs(t, twoCards(), testDriverConn(t)) // the NVIDIA card is not reserved
+	l, err := s.conn.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dom, id := gpuDomain(t, s, testVM{name: "gpu4-unread", managed: true, uefi: true, ports: 4, functions: nvidiaFunctions})
+	d, err := definition(l, dom)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.startDefined(l, dom, d, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("read: %v, want the check's refusal", err)
+	}
+	if err := s.startDefined(l, dom, libvirt.Domain{}, errors.New("cannot read")); err != nil {
+		t.Fatalf("unread: %v, want libvirt's answer, here none", err)
+	}
+	if got := stateOf(t, s, id); got != libvirt.StateRunning {
+		t.Fatalf("the VM is %s", got)
+	}
 }
 
 func TestDriverCheckGPUsBlocksStart(t *testing.T) {
@@ -1074,6 +1177,11 @@ func TestDriverCheckGPUsBlocksStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// paused, it holds the card all the same
+	if err := l.DomainSuspend(holder); err != nil {
+		t.Fatal(err)
+	}
+	refused("in a paused VM", id)
 	if err := l.DomainDestroy(holder); err != nil {
 		t.Fatal(err)
 	}
@@ -1116,6 +1224,8 @@ func TestDriverAutostartCatchUp(t *testing.T) {
 	_, foreign := gpuDomain(t, s, testVM{name: "gpu4-foreign-auto", uefi: true, ports: 4, functions: []string{amdCard}, autostart: true})
 	_, maintained := gpuDomain(t, s, testVM{name: "gpu4-maintained", managed: true, uefi: true, ports: 4, functions: []string{amdCard}, autostart: true})
 	_, plain := gpuDomain(t, s, testVM{name: "gpu4-plain", managed: true, uefi: true, ports: 4, autostart: true})
+	_, held := gpuDomain(t, s, testVM{name: "gpu4-held", managed: true, uefi: true, ports: 4, functions: []string{amdCard}, autostart: true})
+	gpuDomain(t, s, testVM{name: "gpu4-amd-holder", uefi: true, ports: 4, functions: []string{amdCard}, run: true})
 	// the maintenance shut this one down on purpose: its resume starts it
 	if err := writeRecord(maintenanceRecord{Running: []string{maintained.String()}, Boot: "boot-1"}); err != nil {
 		t.Fatal(err)
@@ -1126,7 +1236,7 @@ func TestDriverAutostartCatchUp(t *testing.T) {
 	if len(d.recorded()) != 3 {
 		t.Fatalf("calls %v", d.recorded())
 	}
-	for id, want := range map[uuid.UUID]string{started: libvirt.StateRunning, manual: libvirt.StateShutOff, foreign: libvirt.StateShutOff, maintained: libvirt.StateShutOff, plain: libvirt.StateShutOff} {
+	for id, want := range map[uuid.UUID]string{started: libvirt.StateRunning, manual: libvirt.StateShutOff, foreign: libvirt.StateShutOff, maintained: libvirt.StateShutOff, plain: libvirt.StateShutOff, held: libvirt.StateShutOff} {
 		if got := stateOf(t, s, id); got != want {
 			t.Errorf("%s is %s, want %s", id, got, want)
 		}

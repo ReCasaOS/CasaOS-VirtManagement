@@ -653,13 +653,13 @@ func (s *VMs) releaseGPU(address string) error {
 	if o, ok := owners[address]; ok {
 		dom, err := l.DomainLookupByUUID(golibvirt.UUID(o.id))
 		if err != nil {
-			return err
+			return stateErr(err)
 		}
 		state, err := s.state(l, dom)
 		if err != nil {
-			return err
+			return stateErr(err)
 		}
-		if state == libvirt.StateRunning || state == libvirt.StatePaused {
+		if holdsCard(state) {
 			return fmt.Errorf("%w: %s is using the card; shut it down first", ErrConflict, o.title)
 		}
 	}
@@ -754,7 +754,14 @@ func (s *VMs) resumeReservations() (taken []string) {
 // cards pass checkGPUs. Nothing while the machine gets ready for an upgrade,
 // nor a VM the maintenance shut down (its resume starts it). Errors are logged.
 func (s *VMs) startAfterReservations(taken []string) {
-	if len(taken) == 0 || s.InMaintenance() {
+	if len(taken) == 0 {
+		return
+	}
+
+	// held across the loop, so no maintenance begins meanwhile; the order is maint.mu, then gpuMu
+	s.maint.mu.Lock()
+	defer s.maint.mu.Unlock()
+	if s.maint.state != "" {
 		return
 	}
 
@@ -797,7 +804,7 @@ func (s *VMs) startAfterReservations(taken []string) {
 			continue
 		}
 		d, err := definition(l, dom)
-		if err != nil || d.Metadata == nil || !slices.ContainsFunc(d.GPUs, func(g libvirt.PCIDevice) bool { return slices.Contains(taken, g.Address) }) {
+		if err != nil || !slices.ContainsFunc(cardsOf(d), func(g libvirt.PCIDevice) bool { return slices.Contains(taken, g.Address) }) {
 			continue
 		}
 		if err := s.startDomain(l, dom, d); err != nil {
@@ -810,18 +817,57 @@ func (s *VMs) startAfterReservations(taken []string) {
 
 // definition reads a domain's inactive XML: what its next start will run.
 func definition(l *golibvirt.Libvirt, dom golibvirt.Domain) (libvirt.Domain, error) {
-	desc, err := l.DomainGetXMLDesc(dom, golibvirt.DomainXMLInactive)
+	return readDomain(l, dom, golibvirt.DomainXMLInactive)
+}
+
+// readDomain reads a domain's XML with flags (0: what runs, or the definition of a VM that is off).
+func readDomain(l *golibvirt.Libvirt, dom golibvirt.Domain, flags golibvirt.DomainXMLFlags) (libvirt.Domain, error) {
+	desc, err := l.DomainGetXMLDesc(dom, flags)
 	if err != nil {
 		return libvirt.Domain{}, err
 	}
 	return libvirt.ParseDomainXML(desc)
 }
 
+// cardsOf is the graphics cards the guards hold d to: only a VM CasaOS created
+// has them. A VM made outside it may pass through any PCI device (a network
+// card, a managed card), which it starts and pauses with as it always did.
+func cardsOf(d libvirt.Domain) []libvirt.PCIDevice {
+	if d.Metadata == nil {
+		return nil
+	}
+	return d.GPUs
+}
+
+// holdsCard: a VM in this state may have its card; only one shut off has let go of it.
+func holdsCard(state string) bool { return state != libvirt.StateShutOff }
+
+// stateErr makes a libvirt error about the state of things (a VM gone since it
+// was listed, an operation its state forbids) a conflict, not a fault.
+func stateErr(err error) error {
+	if libvirt.IsOperationInvalid(err) || libvirt.IsNotFound(err) {
+		return fmt.Errorf("%w: %s", ErrConflict, err)
+	}
+	return err
+}
+
+// startDefined starts dom with its definition d, as read with readErr. A
+// definition that could not be read starts the VM as before the cards existed:
+// libvirt's own error, if any, is the answer.
+func (s *VMs) startDefined(l *golibvirt.Libvirt, dom golibvirt.Domain, d libvirt.Domain, readErr error) error {
+	if readErr != nil {
+		logger.Error("the definition of a VM cannot be read, it is started without looking at its graphics cards", zap.String("vm", uuidString(dom.UUID)), zap.Error(readErr))
+		return l.DomainCreate(dom)
+	}
+	return s.startDomain(l, dom, d)
+}
+
 // startDomain starts dom, whose definition d was read. A VM with a graphics
 // card starts under gpuMu, after checkGPUs on its definition read again: no
-// reservation or release slips in between. A VM without one starts as before.
+// reservation or release slips in between.
 func (s *VMs) startDomain(l *golibvirt.Libvirt, dom golibvirt.Domain, d libvirt.Domain) error {
-	if len(d.GPUs) == 0 {
+	// without a card there is nothing to check, and a start never waits behind a 30-second detach
+	if len(cardsOf(d)) == 0 {
 		return l.DomainCreate(dom)
 	}
 
@@ -835,14 +881,17 @@ func (s *VMs) startDomain(l *golibvirt.Libvirt, dom golibvirt.Domain, d libvirt.
 	if err := s.checkGPUs(l, d, uuid.UUID(dom.UUID)); err != nil {
 		return err
 	}
+	// shortcut: a start that hangs holds gpuMu; bound it if the real-card measurements show slow starts
 	return l.DomainCreate(dom)
 }
 
 // checkGPUs refuses to start d (VM id) while one of its cards cannot go to it:
 // not in the box, not reserved (or libvirt still answering about it), or in
-// another VM that runs or is paused. nil when d has no card. Under gpuMu.
+// another VM that is not shut off. nil when d has no card (or CasaOS did not
+// create it). Under gpuMu.
 func (s *VMs) checkGPUs(l *golibvirt.Libvirt, d libvirt.Domain, id uuid.UUID) error {
-	if len(d.GPUs) == 0 {
+	gpus := cardsOf(d)
+	if len(gpus) == 0 {
 		return nil
 	}
 
@@ -853,7 +902,7 @@ func (s *VMs) checkGPUs(l *golibvirt.Libvirt, d libvirt.Domain, id uuid.UUID) er
 		return err
 	}
 
-	for _, g := range d.GPUs {
+	for _, g := range gpus {
 		if cardAt(cards, g.Address) < 0 {
 			return fmt.Errorf("%w: its graphics card is not in this box (%s)", ErrConflict, g.Address)
 		}
@@ -866,11 +915,13 @@ func (s *VMs) checkGPUs(l *golibvirt.Libvirt, d libvirt.Domain, id uuid.UUID) er
 		}
 		dom, err := l.DomainLookupByUUID(golibvirt.UUID(o.id))
 		if err != nil {
-			return err
+			return stateErr(err)
 		}
-		if active, err := l.DomainIsActive(dom); err != nil {
-			return err
-		} else if active != 0 {
+		state, err := s.state(l, dom)
+		if err != nil {
+			return stateErr(err)
+		}
+		if holdsCard(state) {
 			return fmt.Errorf("%w: %s is using its graphics card %s", ErrConflict, o.title, g.Address)
 		}
 	}
@@ -881,14 +932,15 @@ func (s *VMs) checkGPUs(l *golibvirt.Libvirt, d libvirt.Domain, id uuid.UUID) er
 // gpusOf describes the cards of d's definition as the box has them now; the
 // box is only read when d has one.
 func (s *VMs) gpusOf(d libvirt.Domain) []codegen.VMGPU {
-	out := make([]codegen.VMGPU, 0, len(d.GPUs))
-	if len(d.GPUs) == 0 {
+	gpus := cardsOf(d)
+	out := make([]codegen.VMGPU, 0, len(gpus))
+	if len(gpus) == 0 {
 		return out
 	}
 
 	cards, _ := hostpci.List(s.sysPCI, s.sysIOMMU)
 	entries := s.reservedGPUs()
-	for _, g := range d.GPUs {
+	for _, g := range gpus {
 		v := codegen.VMGPU{Address: g.Address, Reserved: s.givable(cards, entries, g.Address)}
 		if i := cardAt(cards, g.Address); i >= 0 {
 			v.Present = true
@@ -907,14 +959,37 @@ func functionsOf(d libvirt.Domain, address string) []string {
 	return slices.DeleteFunc(slices.Clone(d.PCIFunctions), func(f string) bool { return !strings.HasPrefix(f, slot) })
 }
 
-// detachFunction takes a host function out of the VM's definition. libvirt
-// finds a hostdev by its source address, so the guest address written is any.
+// detachFunction takes a host function out of the VM's definition, named by
+// its source alone.
 func (s *VMs) detachFunction(l *golibvirt.Libvirt, dom golibvirt.Domain, function string) error {
-	device, err := libvirt.BuildPCIHostdevXML(function, 1, 0, false)
+	device, err := libvirt.BuildPCIHostdevSourceXML(function)
 	if err != nil {
 		return err
 	}
-	return s.gpuDevs.Detach(l, dom, device)
+	return stateErr(s.gpuDevs.Detach(l, dom, device))
+}
+
+// detachCards takes every function of the cards out of the VM's definition,
+// then reads it again: libvirt answering yes is not taken for the card gone.
+func (s *VMs) detachCards(l *golibvirt.Libvirt, dom golibvirt.Domain, d libvirt.Domain, cards []string) error {
+	for _, c := range cards {
+		for _, f := range functionsOf(d, c) {
+			if err := s.detachFunction(l, dom, f); err != nil {
+				return fmt.Errorf("take back the graphics card %s: %w", c, err)
+			}
+		}
+	}
+
+	after, err := definition(l, dom)
+	if err != nil {
+		return err
+	}
+	for _, c := range cards {
+		if len(functionsOf(after, c)) > 0 {
+			return fmt.Errorf("%w: the graphics card %s could not be taken out of the VM", ErrConflict, c)
+		}
+	}
+	return nil
 }
 
 // SetGPUs gives a VM that is off exactly the reserved cards asked for, every
@@ -960,7 +1035,7 @@ func (s *VMs) SetGPUs(id uuid.UUID, wanted []codegen.GPUID) (codegen.VM, error) 
 	if d.Metadata == nil {
 		return codegen.VM{}, fmt.Errorf("%w: CasaOS did not create this VM, so it does not change its devices", ErrConflict)
 	}
-	if state == libvirt.StateRunning || state == libvirt.StatePaused {
+	if holdsCard(state) {
 		return codegen.VM{}, fmt.Errorf("%w: the VM is %s; turn the VM off first", ErrConflict, state)
 	}
 
@@ -998,20 +1073,29 @@ func (s *VMs) SetGPUs(id uuid.UUID, wanted []codegen.GPUID) (codegen.VM, error) 
 	}
 
 	// taken back first, so that a failure halfway leaves the VM with less, not more
+	var removed []string
 	for _, g := range d.GPUs {
-		if slices.Contains(want, g.Address) {
-			continue
+		if !slices.Contains(want, g.Address) {
+			removed = append(removed, g.Address)
 		}
-		for _, f := range functionsOf(d, g.Address) {
-			if err := s.detachFunction(l, dom, f); err != nil {
-				return codegen.VM{}, fmt.Errorf("take back the graphics card %s: %w", g.Address, err)
-			}
+	}
+	if len(removed) > 0 {
+		if err := s.detachCards(l, dom, d, removed); err != nil {
+			return codegen.VM{}, err
 		}
-		logger.Info("took a graphics card back from a VM", zap.String("vm", d.Name), zap.String("card", g.Address))
+		logger.Info("took graphics cards back from a VM", zap.String("vm", d.Name), zap.Strings("cards", removed))
 	}
 
-	for _, c := range add {
+	for n, c := range add {
 		if err := s.attachCard(l, dom, c); err != nil {
+			// the cards this call gave go too: the VM gets all it was asked, or none of it
+			for _, given := range add[:n] {
+				for _, f := range given.Functions {
+					if err := s.detachFunction(l, dom, f.Address); err != nil {
+						logger.Error("error when taking back a graphics card given in a call that failed", zap.String("function", f.Address), zap.Error(err))
+					}
+				}
+			}
 			return codegen.VM{}, err
 		}
 		logger.Info("gave a graphics card to a VM", zap.String("vm", d.Name), zap.String("card", c.Address))

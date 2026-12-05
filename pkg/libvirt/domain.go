@@ -653,6 +653,25 @@ func BuildPCIHostdevXML(host string, guestBus, function int, multifunction bool)
 	return string(out), err
 }
 
+// BuildPCIHostdevSourceXML writes the host function host as a device to
+// detach: its source only, so libvirt matches it by the host address alone.
+func BuildPCIHostdevSourceXML(host string) (string, error) {
+	m := pciHostAddress.FindStringSubmatch(host)
+	if m == nil {
+		return "", fmt.Errorf("PCI address %q is not domain:bus:slot.function in hex", host)
+	}
+
+	out, err := xml.Marshal(hostdevXML{
+		Mode:    "subsystem",
+		Type:    "pci",
+		Managed: "no",
+		Source: hostdevSourceXML{Address: &pciAddressXML{
+			Domain: "0x" + m[1], Bus: "0x" + m[2], Slot: "0x" + m[3], Function: "0x" + m[4],
+		}},
+	})
+	return string(out), err
+}
+
 // hostAddressOf reads a hostdev's host address back as "0000:01:00.0".
 func hostAddressOf(a *pciAddressXML) (string, bool) {
 	if a == nil {

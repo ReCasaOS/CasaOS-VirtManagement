@@ -447,3 +447,18 @@ func TestFreeRootPort(t *testing.T) {
 		t.Error("no root port at all should fail")
 	}
 }
+
+// A device to detach names the host function only: no guest address for libvirt to compare.
+func TestBuildPCIHostdevSourceXML(t *testing.T) {
+	got, err := BuildPCIHostdevSourceXML("0000:01:00.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `<hostdev mode="subsystem" type="pci" managed="no"><source><address domain="0x0000" bus="0x01" slot="0x00" function="0x1"></address></source></hostdev>`
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	if _, err := BuildPCIHostdevSourceXML("../x"); err == nil {
+		t.Fatal("a bad address is written")
+	}
+}

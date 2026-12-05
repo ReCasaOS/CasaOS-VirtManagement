@@ -612,10 +612,7 @@ func (s *VMs) finishImport(l *golibvirt.Libvirt, pool golibvirt.StoragePool, dom
 
 	if start {
 		d, err := definition(l, dom)
-		if err == nil {
-			err = s.startDomain(l, dom, d)
-		}
-		if err != nil {
+		if err = s.startDefined(l, dom, d, err); err != nil {
 			logger.Error("error when starting an imported VM", zap.String("vm", dom.Name), zap.Error(err))
 		}
 	}
@@ -916,21 +913,19 @@ func (s *VMs) ChangeState(id uuid.UUID, action codegen.VMAction) (codegen.VM, er
 		return codegen.VM{}, errMaintenance
 	}
 
-	// what the VM runs, or will at its start: a card changes both
-	var d libvirt.Domain
+	// what the VM runs, or will at its start: a card changes both. Unread, the
+	// action goes on as before the cards existed.
+	var (
+		d       libvirt.Domain
+		readErr error
+	)
 	if action == codegen.Start || action == codegen.Pause {
-		desc, err := l.DomainGetXMLDesc(dom, 0)
-		if err != nil {
-			return codegen.VM{}, err
-		}
-		if d, err = libvirt.ParseDomainXML(desc); err != nil {
-			return codegen.VM{}, err
-		}
+		d, readErr = readDomain(l, dom, 0)
 	}
 
 	switch action {
 	case codegen.Start:
-		err = s.startDomain(l, dom, d)
+		err = s.startDefined(l, dom, d, readErr)
 	case codegen.Shutdown:
 		err = l.DomainShutdown(dom)
 	case codegen.Reboot:
@@ -941,7 +936,7 @@ func (s *VMs) ChangeState(id uuid.UUID, action codegen.VMAction) (codegen.VM, er
 		err = l.DomainReset(dom, 0)
 	case codegen.Pause:
 		// pause and resume with a card are not measured yet
-		if len(d.GPUs) > 0 {
+		if len(cardsOf(d)) > 0 {
 			return codegen.VM{}, errGPUOff
 		}
 		err = l.DomainSuspend(dom)

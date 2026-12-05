@@ -328,6 +328,69 @@ func (v *VirtManagement) ListHostUSB(ctx echo.Context) error {
 	return ctx.JSON(http.StatusOK, codegen.HostUSBOK{Data: &devices})
 }
 
+// ownerOnly answers anyone but the administrator and the box's own services with 403 (503 when
+// the role cannot be told), and says whether it did: a graphics card is the host's.
+func ownerOnly(ctx echo.Context) (refused bool, err error) {
+	owner, known := readsHostPaths(ctx)
+	if !known {
+		return true, roleUnknown(ctx)
+	}
+	if !owner {
+		message := "only the administrator handles graphics cards"
+		return true, ctx.JSON(http.StatusForbidden, codegen.BaseResponse{Message: &message})
+	}
+
+	return false, nil
+}
+
+func (v *VirtManagement) ListHostGPUs(ctx echo.Context) error {
+	if refused, err := ownerOnly(ctx); refused {
+		return err
+	}
+	gpus, err := v.vms.HostGPUs()
+	if err != nil {
+		return fail(ctx, err)
+	}
+
+	return ctx.JSON(http.StatusOK, codegen.HostGPUsOK{Data: &gpus})
+}
+
+func (v *VirtManagement) ReserveHostGPU(ctx echo.Context, address string) error {
+	if refused, err := ownerOnly(ctx); refused {
+		return err
+	}
+	var req codegen.ReserveHostGPUJSONRequestBody
+	if err := ctx.Bind(&req); err != nil {
+		message := err.Error()
+		return ctx.JSON(http.StatusBadRequest, codegen.BaseResponse{Message: &message})
+	}
+
+	gpus, err := v.vms.ReserveGPU(address, req.Reserved)
+	if err != nil {
+		return fail(ctx, err)
+	}
+
+	return ctx.JSON(http.StatusOK, codegen.HostGPUsOK{Data: &gpus})
+}
+
+func (v *VirtManagement) SetGPUs(ctx echo.Context, id codegen.VMID) error {
+	if refused, err := ownerOnly(ctx); refused {
+		return err
+	}
+	var req codegen.SetGPUsJSONRequestBody
+	if err := ctx.Bind(&req); err != nil {
+		message := err.Error()
+		return ctx.JSON(http.StatusBadRequest, codegen.BaseResponse{Message: &message})
+	}
+
+	vm, err := v.vms.SetGPUs(id, req.Devices)
+	if err != nil {
+		return fail(ctx, err)
+	}
+
+	return ctx.JSON(http.StatusOK, codegen.VMOK{Data: &vm})
+}
+
 func (v *VirtManagement) SetUSB(ctx echo.Context, id codegen.VMID) error {
 	var req codegen.SetUSBJSONRequestBody
 	if err := ctx.Bind(&req); err != nil {

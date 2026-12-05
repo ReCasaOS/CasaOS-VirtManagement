@@ -18,6 +18,7 @@ import (
 	"github.com/ReCasaOS/CasaOS-VirtManagement/codegen"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/config"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/firewall"
+	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/hostpci"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/libvirt"
 	golibvirt "github.com/digitalocean/go-libvirt"
 	"github.com/google/uuid"
@@ -52,12 +53,25 @@ type VMs struct {
 
 	// maint is the maintenance around an upgrade of the operating system.
 	maint maintenance
+
+	// graphics cards reserved for VMs (gpus.go): gpuMu lets one reservation,
+	// release or resume run at a time; the paths and the detach limit are
+	// fields so a test points them at a fake /sys and a temp folder
+	gpuMu                     sync.Mutex
+	sysPCI, sysIOMMU          string
+	gpuStateFile, gpuAppsFile string
+	detachLimit               time.Duration
+	nodeDevs                  nodeDevices
+	gpuDevs                   deviceConfig
+	gpuMarks                  gpuMarks
 }
 
 func NewVMs(ctx context.Context, conn *libvirt.Conn, events *Events, net libvirt.NetworkSpec, fw *firewall.Firewall) *VMs {
 	downloads := NewDownloads(ctx, func() string { return filepath.Join(config.StoragePath(), ISOFolderName) })
 	return &VMs{conn: conn, events: events, ctx: ctx, creating: map[string]bool{}, net: net, fw: fw,
-		Downloads: downloads, Uploads: NewUploads(downloads, config.MaxUploadBytes())}
+		Downloads: downloads, Uploads: NewUploads(downloads, config.MaxUploadBytes()),
+		sysPCI: hostpci.SysPCI, sysIOMMU: hostpci.SysIOMMU, gpuStateFile: GPUStateFile, gpuAppsFile: GPUAppsFile,
+		detachLimit: 30 * time.Second, nodeDevs: libvirtNodeDevices{conn}, gpuDevs: libvirtDeviceConfig{}}
 }
 
 // Network is the CasaOS network.
@@ -244,6 +258,7 @@ func (s *VMs) toVM(l *golibvirt.Libvirt, dom golibvirt.Domain) (codegen.VM, erro
 	}
 
 	usb := usbOf(next, hostUSB())
+	gpus := s.gpusOf(next)
 	shares := sharesOut(next)
 
 	// libvirt starts it with itself, at the host's boot; unknown reads as off
@@ -255,6 +270,7 @@ func (s *VMs) toVM(l *golibvirt.Libvirt, dom golibvirt.Domain) (codegen.VM, erro
 	return codegen.VM{
 		Autostart:      &autostart,
 		Usb:            &usb,
+		Gpus:           &gpus,
 		Shares:         &shares,
 		Os:             &osName,
 		Snapshots:      &snapshots,
@@ -548,7 +564,12 @@ func (s *VMs) Create(req codegen.VMCreate) (codegen.VM, bool, error) {
 	s.events.Publish(EventCreateEnd, map[string]string{PropertyID: id, PropertyName: name, PropertyTitle: title})
 
 	if start {
-		if err := l.DomainCreate(dom); err != nil {
+		// the definition just written: a new VM has no card, so this costs no call to libvirt
+		d, err := libvirt.ParseDomainXML(domXML)
+		if err == nil {
+			err = s.startDomain(l, dom, d)
+		}
+		if err != nil {
 			// the VM exists; say why it did not start
 			vm, _ := s.toVM(l, dom)
 			return vm, false, fmt.Errorf("%w: the VM was created but did not start: %s", ErrConflict, err)
@@ -590,7 +611,8 @@ func (s *VMs) finishImport(l *golibvirt.Libvirt, pool golibvirt.StoragePool, dom
 	s.events.Publish(EventCreateEnd, properties)
 
 	if start {
-		if err := l.DomainCreate(dom); err != nil {
+		d, err := definition(l, dom)
+		if err = s.startDefined(l, dom, d, err); err != nil {
 			logger.Error("error when starting an imported VM", zap.String("vm", dom.Name), zap.Error(err))
 		}
 	}
@@ -891,9 +913,19 @@ func (s *VMs) ChangeState(id uuid.UUID, action codegen.VMAction) (codegen.VM, er
 		return codegen.VM{}, errMaintenance
 	}
 
+	// what the VM runs, or will at its start: a card changes both. Unread, the
+	// action goes on as before the cards existed.
+	var (
+		d       libvirt.Domain
+		readErr error
+	)
+	if action == codegen.Start || action == codegen.Pause {
+		d, readErr = readDomain(l, dom, 0)
+	}
+
 	switch action {
 	case codegen.Start:
-		err = l.DomainCreate(dom)
+		err = s.startDefined(l, dom, d, readErr)
 	case codegen.Shutdown:
 		err = l.DomainShutdown(dom)
 	case codegen.Reboot:
@@ -903,6 +935,10 @@ func (s *VMs) ChangeState(id uuid.UUID, action codegen.VMAction) (codegen.VM, er
 	case codegen.Reset:
 		err = l.DomainReset(dom, 0)
 	case codegen.Pause:
+		// pause and resume with a card are not measured yet
+		if len(cardsOf(d)) > 0 {
+			return codegen.VM{}, errGPUOff
+		}
 		err = l.DomainSuspend(dom)
 	case codegen.Resume:
 		err = l.DomainResume(dom)

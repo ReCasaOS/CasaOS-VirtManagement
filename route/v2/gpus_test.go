@@ -6,6 +6,7 @@ import (
 
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/libvirt"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/service"
+	"github.com/google/uuid"
 )
 
 // An account that is not the administrator is refused the GPU routes.
@@ -21,6 +22,10 @@ func TestGPURoutesAreTheAdministrators(t *testing.T) {
 	reserve := caller("2", false)
 	if err := v.ReserveHostGPU(reserve, "0000:01:00.0"); err != nil || reserve.Response().Status != http.StatusForbidden {
 		t.Fatalf("PUT by a user: %v %d", err, reserve.Response().Status)
+	}
+	give := caller("2", false)
+	if err := v.SetGPUs(give, uuid.New()); err != nil || give.Response().Status != http.StatusForbidden {
+		t.Fatalf("PUT a VM's cards by a user: %v %d", err, give.Response().Status)
 	}
 	admin := caller("1", false)
 	if err := v.ListHostGPUs(admin); err != nil || admin.Response().Status != http.StatusOK {

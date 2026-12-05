@@ -336,7 +336,7 @@ func ownerOnly(ctx echo.Context) (refused bool, err error) {
 		return true, roleUnknown(ctx)
 	}
 	if !owner {
-		message := "only the administrator reserves graphics cards"
+		message := "only the administrator handles graphics cards"
 		return true, ctx.JSON(http.StatusForbidden, codegen.BaseResponse{Message: &message})
 	}
 
@@ -371,6 +371,24 @@ func (v *VirtManagement) ReserveHostGPU(ctx echo.Context, address string) error 
 	}
 
 	return ctx.JSON(http.StatusOK, codegen.HostGPUsOK{Data: &gpus})
+}
+
+func (v *VirtManagement) SetGPUs(ctx echo.Context, id codegen.VMID) error {
+	if refused, err := ownerOnly(ctx); refused {
+		return err
+	}
+	var req codegen.SetGPUsJSONRequestBody
+	if err := ctx.Bind(&req); err != nil {
+		message := err.Error()
+		return ctx.JSON(http.StatusBadRequest, codegen.BaseResponse{Message: &message})
+	}
+
+	vm, err := v.vms.SetGPUs(id, req.Devices)
+	if err != nil {
+		return fail(ctx, err)
+	}
+
+	return ctx.JSON(http.StatusOK, codegen.VMOK{Data: &vm})
 }
 
 func (v *VirtManagement) SetUSB(ctx echo.Context, id codegen.VMID) error {

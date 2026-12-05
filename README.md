@@ -18,6 +18,7 @@ Virtual machines for a ReCasaOS box: a service that drives libvirt and QEMU, and
 - **Snapshots** with the VM off or on (qemu-img off, QMP on; UEFI variables included; no memory). Going back and deleting need the VM off.
 - **Network**, per VM: the CasaOS NAT network (fixed or DHCP address, port forwards from the host, reachable from containers), an existing host bridge, or macvtap on a wired card. The service never creates or changes host bridges.
 - **USB passthrough**, live on a running VM; devices the host needs (its network card, a mounted disk) are refused.
+- **A whole graphics card** for a VM (amd64): the owner reserves a card for VMs (every function of it goes from the host's drivers to vfio-pci, and apps no longer get it), then gives it to a VM that is off and uses UEFI; all its functions go on one PCIe port of the VM. A VM whose card is missing, not reserved, or in another VM that runs does not start. A VM with a card is not paused and has no live snapshot (with the VM off, it does). After the host's boot, the service takes its reserved cards back and starts the VMs that start with the host and could not, for want of their card. Not done: a card shared between the host and VMs (SR-IOV, vGPU), plugging a card into a running VM, a box's only card, BIOS VMs, other PCI devices (network or disk controllers), arm64, Windows guests, the VM's display on the card, a ROM file, hiding the hypervisor; no driver is installed on the host or in the VM. Nothing of it has run on a real card yet.
 - **Shared folders**: folders of the host under /DATA or /media given to a VM over virtiofs, which the guest mounts by tag (`mount -t virtiofs <tag> <folder>`); at the VM's next start. Needs `virtiofsd` on the host (`apt install virtiofsd`; the host reports `virtiofs`). The first share turns on shared memory (memfd) for the VM.
 - **Statistics**: CPU, memory, network and disk history per VM, and alerts when a VM is busy, short of memory or crashed (see below).
 - **Images from a URL** the user gives, with an optional sha256. No built-in catalogue: the box only contacts addresses the user gives.
@@ -30,8 +31,9 @@ The service listens on a random loopback port and registers `/v2/virt_management
 | Path under `/v2/virt_management` | |
 |---|---|
 | `/host`, `/host/storage`, `/host/usb`, `/storage` | what the host offers, and the default disk folder |
+| `/host/gpus`, `/host/gpus/{address}` | the host's graphics cards, and reserving one for VMs (the owner only) |
 | `/vms`, `/vms/{id}`, `/vms/{id}/{action}` | list, create, change, delete, start/stop/… |
-| `/vms/{id}/cdrom`, `/disks`, `/snapshots`, `/usb`, `/ports` | a VM's devices, snapshots and port forwards |
+| `/vms/{id}/cdrom`, `/disks`, `/snapshots`, `/usb`, `/gpus`, `/ports` | a VM's devices, snapshots and port forwards (`/gpus`: the owner only) |
 | `/vms/{id}/console` | the VNC WebSocket (the only route that takes the token as `?token=`) |
 | `/images`, `/images/downloads`, `/images/upload` | ISOs and disk images, downloads from a URL, and uploads from the browser |
 | `/stats` | the VMs and their latest CPU and memory use |
@@ -49,6 +51,7 @@ On a host:
 - the libvirt network `casaos` (bridge `casaos0`, 192.168.123.0/24)
 - `[images] MaxUploadGiB` (default 64, at most 1048576): the largest image the browser can upload
 - `/var/log/casaos/virt-management.log`
+- `/var/lib/casaos/virt-management/reserved-gpus.json` (the cards reserved for VMs) and `/var/lib/casaos/gpu-reserved` (their addresses, which AppManagement keeps from apps)
 - `/var/lib/casaos/stats/virt_management/` (`[stats] Path`): the VMs' statistics history and alert settings
 - `casaos-virt-management.service`, after libvirtd
 

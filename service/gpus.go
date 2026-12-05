@@ -286,25 +286,15 @@ func (s *VMs) reservedGPUs() []reservedGPU {
 	return entries
 }
 
-// changeableGPUState is the state file for a reservation, which refuses to
-// overwrite a file it cannot read.
-func (s *VMs) changeableGPUState() ([]reservedGPU, error) {
-	entries, err := s.readGPUState()
-	if err != nil {
-		return nil, fmt.Errorf("%w: the reserved graphics cards file %s cannot be read (%v); give a card back first, which sets that file aside", ErrConflict, s.gpuStateFile, err)
-	}
-	return entries, nil
-}
-
 // setBrokenStateAside renames a state file that cannot be read to
-// <file>.broken-<unix time>, so a give-back goes on from no reservation: the
-// owner clears the situation from the dashboard.
+// <file>.broken-<unix time>, so a reservation or a give-back goes on from no
+// reservation: the owner clears the situation from the dashboard.
 func (s *VMs) setBrokenStateAside(readErr error) error {
 	aside := fmt.Sprintf("%s.broken-%d", s.gpuStateFile, time.Now().Unix())
 	if err := os.Rename(s.gpuStateFile, aside); err != nil {
 		return fmt.Errorf("%w: the reserved graphics cards file %s cannot be read (%v), nor set aside: %v", ErrConflict, s.gpuStateFile, readErr, err)
 	}
-	logger.Error("the reserved graphics cards file cannot be read; it is set aside and no card is reserved any more", zap.String("aside", aside), zap.Error(readErr))
+	logger.Warn("the reserved graphics cards file cannot be read; it is set aside and no card is reserved any more", zap.String("path", s.gpuStateFile), zap.String("aside", aside), zap.Error(readErr))
 	return nil
 }
 
@@ -486,10 +476,8 @@ var errUncertain = fmt.Errorf("%w: libvirt has not answered about this card yet"
 var errGPUOff = fmt.Errorf("%w: not with a graphics card: turn the VM off first", ErrConflict)
 
 func (s *VMs) reserveGPU(address string) error {
-	entries, err := s.changeableGPUState()
-	if err != nil {
-		return err
-	}
+	// a file that cannot be read is set aside once nothing refuses the reservation
+	entries, broken := s.readGPUState()
 	cards, iommu := hostpci.List(s.sysPCI, s.sysIOMMU)
 	i := cardAt(cards, address)
 	if i < 0 {
@@ -505,6 +493,11 @@ func (s *VMs) reserveGPU(address string) error {
 	}
 	if b := blockerOf(card, cards, iommu, entries); b != "" {
 		return fmt.Errorf("%w: %s", ErrConflict, blockerSentences[b])
+	}
+	if broken != nil {
+		if err := s.setBrokenStateAside(broken); err != nil {
+			return err
+		}
 	}
 
 	moved, err := s.detachCard(card)

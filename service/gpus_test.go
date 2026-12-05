@@ -613,12 +613,19 @@ func TestResumeBrokenStateFile(t *testing.T) {
 		t.Fatalf("apps file %q", got)
 	}
 
-	// a file that cannot be read is not overwritten by a reservation
-	if _, err := s.ReserveGPU(nvidiaCard, true); !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "give a card back first") {
+	// a reservation sets the file that cannot be read aside, and goes on from no reservation
+	if _, err := s.ReserveGPU(nvidiaCard, true); err != nil {
 		t.Fatalf("reserve over a broken file: %v", err)
 	}
-	if got := readFile(t, s.gpuStateFile); got != "{not json" || len(d.recorded()) != 0 {
-		t.Fatalf("file %q, calls %v", got, d.recorded())
+	aside, _ := filepath.Glob(s.gpuStateFile + ".broken-*")
+	if len(aside) != 1 || readFile(t, aside[0]) != "{not json" {
+		t.Fatalf("set aside: %v", aside)
+	}
+	if got := s.reservedGPUs(); !slices.Equal(got, []reservedGPU{{Address: nvidiaCard, VendorID: "10de", DeviceID: "2206"}}) {
+		t.Fatalf("state file %v", got)
+	}
+	if got := readFile(t, s.gpuAppsFile); got != nvidiaCard+"\n" || len(d.recorded()) != 2 {
+		t.Fatalf("apps file %q, calls %v", got, d.recorded())
 	}
 }
 

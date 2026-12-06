@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -207,7 +208,11 @@ func TestDriverTheCopyCatchesWhatNoEventTold(t *testing.T) {
 	old := definitionsEvery
 	definitionsEvery = 20 * time.Millisecond
 	t.Cleanup(func() { definitionsEvery = old })
-	go vms.RunDefinitions(t.Context())
+	// the loop is over before the folder of the copy is given back
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); vms.RunDefinitions(ctx) }()
+	t.Cleanup(func() { stop(); <-done })
 
 	l, _ := vms.conn.Get()
 	dom, err := l.DomainLookupByName(vm.Name)

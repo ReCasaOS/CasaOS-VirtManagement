@@ -107,3 +107,25 @@ func TestQMPReturn(t *testing.T) {
 		t.Errorf("QMP error: err = %v", err)
 	}
 }
+
+func TestDriverLiveSnapshotRefusedWithACard(t *testing.T) {
+	s, _ := reservedThreeCards(t)
+	_, on := gpuDomain(t, s, testVM{name: "gpu4-snap-on", managed: true, uefi: true, ports: 4, functions: nvidiaFunctions, run: true})
+	_, off := gpuDomain(t, s, testVM{name: "gpu4-snap-off", managed: true, uefi: true, ports: 4, functions: []string{amdCard}})
+
+	if _, err := s.CreateSnapshot(on, "before"); !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "not with a graphics card: turn the VM off first") {
+		t.Fatalf("live snapshot: %v", err)
+	}
+	if got := stateOf(t, s, on); got != libvirt.StateRunning {
+		t.Fatalf("the VM is %s", got)
+	}
+
+	// with the VM off, the snapshot is taken as without a card
+	vm, err := s.CreateSnapshot(off, "before")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.Snapshots == nil || len(*vm.Snapshots) != 1 {
+		t.Fatalf("snapshots %+v", vm.Snapshots)
+	}
+}

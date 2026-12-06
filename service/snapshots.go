@@ -103,6 +103,10 @@ func (s *VMs) CreateSnapshot(id uuid.UUID, name string) (codegen.VM, error) {
 	snap := libvirt.Snapshot{ID: nextSnapshotID(d.Metadata.Snapshots), Name: name, Created: time.Now().UTC().Format(time.RFC3339)}
 
 	live := state == libvirt.StateRunning || state == libvirt.StatePaused
+	// pause and resume with a card are not measured yet: refused before any freeze or pause
+	if live && len(cardsOf(d)) > 0 {
+		return codegen.VM{}, errGPUOff
+	}
 
 	var undo func()
 	if live {

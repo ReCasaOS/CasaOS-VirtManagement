@@ -50,6 +50,7 @@ On a host:
 - `[images] MaxUploadGiB` (default 64, at most 1048576): the largest image the browser can upload
 - `/var/log/casaos/virt-management.log`
 - `/var/lib/casaos/stats/virt_management/` (`[stats] Path`): the VMs' statistics history and alert settings
+- `/var/lib/casaos/virt-definitions/` (`[definitions] Path`): a copy of each VM's definition and UEFI variables, kept up to date for the backup of the box
 - `casaos-virt-management.service`, after libvirtd
 
 ## Uploading an image

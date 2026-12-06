@@ -110,6 +110,11 @@ func main() {
 	conn.OnConnect(vms.PrepareNetwork)
 	go vms.RunFirewall(ctx)
 
+	// the copy of the definitions a backup of the box takes
+	events.OnChanged(vms.DefinitionChanged)
+	conn.OnConnect(func(context.Context, *golibvirt.Libvirt) { vms.QueueDefinitionsSync() })
+	go vms.RunDefinitions(ctx)
+
 	// setup listener
 	listener, err := net.Listen("tcp", net.JoinHostPort(common.Localhost, "0"))
 	if err != nil {

@@ -120,6 +120,18 @@ func InitV2Router(conn *libvirt.Conn, vms *service.VMs, st *service.Stats) http.
 		},
 	}))
 
+	// every request that may change a VM is followed by a pass over the copy of
+	// the definitions: some changes (title, ports) raise no lifecycle event
+	e.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			err := next(c)
+			if m := c.Request().Method; m != http.MethodGet && m != http.MethodOptions {
+				vms.QueueDefinitionsSync()
+			}
+			return err
+		}
+	})
+
 	e.Use(middleware.OapiRequestValidatorWithOptions(_swagger, &middleware.Options{
 		Options: openapi3filter.Options{AuthenticationFunc: openapi3filter.NoopAuthenticationFunc},
 		Skipper: func(c echo.Context) bool { return isStatsRulesPut(c) || isImageUpload(c) },

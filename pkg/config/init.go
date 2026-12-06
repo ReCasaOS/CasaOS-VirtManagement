@@ -41,6 +41,10 @@ var (
 		Path: "/var/lib/casaos/stats/virt_management",
 	}
 
+	DefinitionsInfo = &DefinitionsModel{
+		Path: "/var/lib/casaos/virt-definitions",
+	}
+
 	Cfg            *ini.File
 	ConfigFilePath string
 )
@@ -73,6 +77,7 @@ func InitSetup(config string, sample string) {
 	mapTo("network", NetworkInfo)
 	mapTo("storage", StorageInfo)
 	mapTo("stats", StatsInfo)
+	mapTo("definitions", DefinitionsInfo)
 	mapTo("images", ImagesInfo)
 }
 

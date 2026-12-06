@@ -66,6 +66,7 @@ var EventTypes = []external.EventType{
 type Events struct {
 	runtimePath string
 	lifecycle   atomic.Pointer[func(vmstats.LifecycleEvent)]
+	changed     atomic.Pointer[func(vmstats.LifecycleEvent)]
 	noHook      sync.Once
 }
 
@@ -90,10 +91,22 @@ func (e *Events) StatsDisabled() { e.noHook.Do(func() {}) }
 // before its own RPCs; f must not block.
 func (e *Events) OnLifecycle(f func(vmstats.LifecycleEvent)) { e.lifecycle.Store(&f) }
 
-// HandleLifecycle passes ev to the OnLifecycle hook, if one is set.
+// OnChanged has f called with the lifecycle events after which a VM's
+// definition, its UEFI variables or its existence may differ: defined, stopped
+// (the guest writes its variables while it runs) and undefined. f must not block.
+func (e *Events) OnChanged(f func(vmstats.LifecycleEvent)) { e.changed.Store(&f) }
+
+// HandleLifecycle passes ev to the OnLifecycle hook and, when it may have
+// changed a definition, to the OnChanged one.
 func (e *Events) HandleLifecycle(ev vmstats.LifecycleEvent) {
 	if f := e.lifecycle.Load(); f != nil {
 		(*f)(ev)
+	}
+	switch ev.Event {
+	case golibvirt.DomainEventDefined, golibvirt.DomainEventStopped, golibvirt.DomainEventUndefined:
+		if f := e.changed.Load(); f != nil {
+			(*f)(ev)
+		}
 	}
 }
 

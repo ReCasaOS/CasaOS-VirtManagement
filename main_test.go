@@ -94,3 +94,30 @@ func TestMainWiresTheStatisticsInOrder(t *testing.T) {
 		t.Errorf("service.NewStats called %d times: main must open the statistics through openStats only", n)
 	}
 }
+
+// The flag that puts definitions back must never reach what the service
+// publishes: its address file and its gateway route belong to the running service.
+func TestTheRestoreFlagLeavesBeforeAnythingIsPublished(t *testing.T) {
+	raw, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(raw)
+	at := strings.Index(src, "os.Exit(restoreCommand(")
+	if at < 0 {
+		t.Fatal("main no longer hands -restore-definitions to restoreCommand")
+	}
+	for _, published := range []string{"events.Register(ctx)", "net.Listen(", "CreateRoute("} {
+		if i := strings.Index(src, published); i < 0 || i < at {
+			t.Errorf("%s comes before the restore flag is handled (or is gone)", published)
+		}
+	}
+}
+
+func TestAnUnreadableFolderEndsTheRestoreCommandWithoutALine(t *testing.T) {
+	logger.LogInitConsoleOnly()
+	var out strings.Builder
+	if code := restoreCommand(t.Context(), t.TempDir(), &out); code != 1 || out.Len() != 0 {
+		t.Fatalf("code %d, output %q", code, out.String())
+	}
+}

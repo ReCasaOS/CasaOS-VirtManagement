@@ -88,3 +88,107 @@ func TestDriverTheCopyFollowsLibvirt(t *testing.T) {
 		t.Errorf("a deleted VM left files: %v", got)
 	}
 }
+
+// savedCopy creates a VM that is off, copies the definitions as a backup
+// would take them, and returns the VM and that copy.
+func savedCopy(t *testing.T, vms *VMs) (codegen.VM, string) {
+	t.Helper()
+
+	dir := definitionsDir(t)
+	l, err := vms.conn.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vms.PrepareNetwork(t.Context(), l)
+
+	start, autostart := false, true
+	vm, _, err := vms.Create(codegen.VMCreate{Title: "CI machine", Vcpus: 1, MemoryMib: 256, DiskGib: 1, Start: &start, Autostart: &autostart})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = vms.ChangeState(vm.Id, codegen.ForceOff)
+		_, _ = vms.Delete(vm.Id, true)
+	})
+	if vm.Network == nil || vm.Network.Ip == nil {
+		t.Fatalf("the VM has no fixed address: %+v", vm.Network)
+	}
+
+	if err := vms.SyncDefinitions(); err != nil {
+		t.Fatal(err)
+	}
+	saved := filepath.Join(t.TempDir(), "saved")
+	if err := os.CopyFS(saved, os.DirFS(dir)); err != nil {
+		t.Fatal(err)
+	}
+
+	return vm, saved
+}
+
+func TestDriverDefinitionsComeBack(t *testing.T) {
+	vms, _ := testDriverVMs(t)
+	vm, saved := savedCopy(t, vms)
+	l, _ := vms.conn.Get()
+
+	// the system disk is lost: libvirt forgets the VM, its disk stays
+	if _, err := vms.Delete(vm.Id, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vms.Get(vm.Id); err == nil {
+		t.Fatal("the VM is still defined")
+	}
+	// the test driver keeps volumes in memory: the disk a real libvirt would have left is made here
+	disks := indexIn(t, saved).VMs[0].Disks
+	if err := os.WriteFile(disks[0], nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := vms.RestoreDefinitions(l, saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 1 || out[0].State != StateRestored || out[0].Name != vm.Name || out[0].Title != "CI machine" || len(out[0].Notes) != 0 {
+		t.Fatalf("%+v", out)
+	}
+
+	back, err := vms.Get(vm.Id)
+	if err != nil {
+		t.Fatalf("the VM did not come back under its id: %v", err)
+	}
+	if back.Name != vm.Name || back.Title != vm.Title || back.Network == nil || back.Network.Ip == nil || *back.Network.Ip != *vm.Network.Ip ||
+		back.Network.Mac == nil || vm.Network.Mac == nil || *back.Network.Mac != *vm.Network.Mac {
+		t.Errorf("came back as %+v (network %+v), was %+v (network %+v)", back, back.Network, vm, vm.Network)
+	}
+	if back.Autostart == nil || !*back.Autostart {
+		t.Error("it no longer starts with the box")
+	}
+	if string(back.State) != "running" {
+		t.Errorf("a VM that starts with the box was left %s", back.State)
+	}
+
+	again, err := vms.RestoreDefinitions(l, saved)
+	if err != nil || len(again) != 1 || again[0].State != StatePresent {
+		t.Fatalf("a second pass: %+v %v", again, err)
+	}
+}
+
+func TestDriverAVMWithoutItsDiskIsNotDefined(t *testing.T) {
+	vms, _ := testDriverVMs(t)
+	vm, saved := savedCopy(t, vms)
+	l, _ := vms.conn.Get()
+
+	if _, err := vms.Delete(vm.Id, true); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := vms.RestoreDefinitions(l, saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 1 || out[0].State != StateMissingDisk || !strings.HasSuffix(out[0].Detail, vm.Name+".qcow2") {
+		t.Fatalf("%+v", out)
+	}
+	if _, err := vms.Get(vm.Id); err == nil {
+		t.Fatal("a VM without its disk was defined")
+	}
+}

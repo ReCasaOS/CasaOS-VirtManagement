@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	golibvirt "github.com/digitalocean/go-libvirt"
@@ -57,6 +59,10 @@ var definitionName = regexp.MustCompile(`^[0-9A-Za-z_][0-9A-Za-z_.-]{0,63}$`)
 
 // writeFileAtomic never leaves a half-written file under name.
 func writeFileAtomic(name string, content []byte) error {
+	// the passes are many and most change nothing
+	if was, err := os.ReadFile(name); err == nil && bytes.Equal(was, content) {
+		return nil
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(name), ".tmp-*")
 	if err != nil {
 		return err
@@ -299,14 +305,21 @@ func (s *VMs) definitionsPass() {
 	}
 }
 
+// definitionsEvery is the pass RunDefinitions takes when nothing asked for one.
+var definitionsEvery = 10 * time.Minute
+
 // RunDefinitions keeps the copy of the definitions up to date until ctx is done.
 func (s *VMs) RunDefinitions(ctx context.Context) {
+	// what another process changes in libvirt (an address, an autostart) raises no event here
+	every := time.NewTicker(definitionsEvery)
+	defer every.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-s.defQueue:
-			s.definitionsPass()
+		case <-every.C:
 		}
+		s.definitionsPass()
 	}
 }

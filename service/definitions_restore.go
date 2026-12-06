@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -38,13 +39,19 @@ type RestoredVM struct {
 // planRestore decides without touching anything: present, missing_disk, or a
 // State left empty for a VM to define. A VM is never defined without its
 // disks: it would show, then refuse to start.
-func planRestore(entry DefinitionEntry, disks []string, exists func(name, uuid string) bool) RestoredVM {
+func planRestore(entry DefinitionEntry, disks []string, exists func(name, uuid string) (bool, error)) RestoredVM {
 	vm := RestoredVM{Name: entry.Name, Title: entry.Title}
 	if vm.Title == "" {
 		vm.Title = entry.Name
 	}
 
-	if exists(entry.Name, entry.UUID) {
+	here, err := exists(entry.Name, entry.UUID)
+	if err != nil {
+		// it may be here, and running: nothing of it is touched
+		vm.State, vm.Detail = StateRefused, "libvirt could not say whether it is already here: "+err.Error()
+		return vm
+	}
+	if here {
 		vm.State = StatePresent
 		return vm
 	}
@@ -58,12 +65,45 @@ func planRestore(entry DefinitionEntry, disks []string, exists func(name, uuid s
 	return vm
 }
 
+// nvramHome is where libvirt keeps the UEFI variables of its domains. The path
+// comes out of a definition this machine did not write: nothing is written
+// anywhere else.
+var nvramHome = "/var/lib/libvirt/qemu/nvram"
+
+// foreignDisk and qemuArguments are what a definition of this module never has.
+var (
+	foreignDisk   = regexp.MustCompile(`<disk\b[^>]*\btype=['"]([^'"]*)['"]`)
+	qemuArguments = regexp.MustCompile(`<qemu:|xmlns:qemu=`)
+)
+
+// foreign says why a definition is not one this module wrote, "" when it is.
+// The copy comes out of a backup, and what is defined here runs as root's QEMU.
+func foreign(domainXML string, d libvirt.Domain) string {
+	if d.Metadata == nil {
+		return "it is not a virtual machine of this module"
+	}
+	if qemuArguments.MatchString(domainXML) {
+		return "it passes arguments of its own to QEMU"
+	}
+	for _, disk := range foreignDisk.FindAllStringSubmatch(domainXML, -1) {
+		if disk[1] != "file" {
+			return "it has a disk that is not a file"
+		}
+	}
+
+	return ""
+}
+
 // placeNVRAM copies name's UEFI variables and their snapshot copies from dir
-// to where the definition keeps them, and returns what it wrote. libvirt gives
-// the files to the user QEMU runs as when the VM starts.
+// to where the definition keeps them, and returns what it wrote: a file that
+// is already there is left as it is. libvirt gives the files to the user QEMU
+// runs as when the VM starts.
 func placeNVRAM(dir, name, nvram string) ([]string, error) {
 	if nvram == "" {
 		return nil, nil
+	}
+	if filepath.Dir(filepath.Clean(nvram)) != filepath.Clean(nvramHome) || filepath.Clean(nvram) != nvram {
+		return nil, fmt.Errorf("they are kept outside %s", nvramHome)
 	}
 
 	copies := map[string]string{filepath.Join(dir, name+".nvram"): nvram}
@@ -77,7 +117,11 @@ func placeNVRAM(dir, name, nvram string) ([]string, error) {
 
 	var placed []string
 	for src, dst := range copies {
-		if _, err := os.Stat(src); err != nil {
+		// a link in the copy is not followed, and what this machine has is not replaced
+		if info, err := os.Lstat(src); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if _, err := os.Lstat(dst); err == nil {
 			continue
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -109,16 +153,22 @@ func (s *VMs) RestoreDefinitions(l *golibvirt.Libvirt, dir string) ([]RestoredVM
 	}
 	slices.SortFunc(index.VMs, func(a, b DefinitionEntry) int { return strings.Compare(a.Name, b.Name) })
 
-	exists := func(name, id string) bool {
-		if _, err := l.DomainLookupByName(name); err == nil {
-			return true
+	// absent only when libvirt says so: an answer that failed says nothing
+	exists := func(name, id string) (bool, error) {
+		_, err := l.DomainLookupByName(name)
+		if err == nil || !libvirt.IsNotFound(err) {
+			return err == nil, err
 		}
-		if parsed, err := uuid.Parse(id); err == nil {
-			if _, err := l.DomainLookupByUUID(golibvirt.UUID(parsed)); err == nil {
-				return true
-			}
+		parsed, err := uuid.Parse(id)
+		if err != nil {
+			return false, nil
 		}
-		return false
+		_, err = l.DomainLookupByUUID(golibvirt.UUID(parsed))
+		if err == nil || !libvirt.IsNotFound(err) {
+			return err == nil, err
+		}
+
+		return false, nil
 	}
 
 	out := make([]RestoredVM, 0, len(index.VMs))
@@ -147,7 +197,7 @@ func (s *VMs) RestoreDefinitions(l *golibvirt.Libvirt, dir string) ([]RestoredVM
 }
 
 // restoreDefinition puts one VM back, and says whether it defined it.
-func (s *VMs) restoreDefinition(l *golibvirt.Libvirt, dir string, entry DefinitionEntry, exists func(name, uuid string) bool) (RestoredVM, golibvirt.Domain, bool) {
+func (s *VMs) restoreDefinition(l *golibvirt.Libvirt, dir string, entry DefinitionEntry, exists func(name, uuid string) (bool, error)) (RestoredVM, golibvirt.Domain, bool) {
 	refused := func(vm RestoredVM, why string) (RestoredVM, golibvirt.Domain, bool) {
 		vm.State, vm.Detail = StateRefused, why
 		return vm, golibvirt.Domain{}, false
@@ -159,7 +209,7 @@ func (s *VMs) restoreDefinition(l *golibvirt.Libvirt, dir string, entry Definiti
 		if vm := planRestore(entry, nil, exists); vm.State != "" {
 			return vm, golibvirt.Domain{}, false
 		}
-		return refused(planRestore(entry, nil, func(string, string) bool { return false }), "its definition is not in the copy")
+		return refused(planRestore(entry, nil, func(string, string) (bool, error) { return false, nil }), "its definition is not in the copy")
 	}
 	d, err := libvirt.ParseDomainXML(string(raw))
 	if err != nil || d.Name != entry.Name {
@@ -174,6 +224,9 @@ func (s *VMs) restoreDefinition(l *golibvirt.Libvirt, dir string, entry Definiti
 	vm := planRestore(entry, disks, exists)
 	if vm.State != "" {
 		return vm, golibvirt.Domain{}, false
+	}
+	if why := foreign(string(raw), d); why != "" {
+		return refused(vm, why)
 	}
 
 	placed, err := placeNVRAM(dir, entry.Name, d.NVRAM)

@@ -241,6 +241,25 @@ func wireStats(events *service.Events, st *service.Stats) {
 // been installed a moment ago.
 var restoreWait = 2 * time.Minute
 
+// waitFor tries every pause until try succeeds, and gives its last error once
+// limit has passed or ctx is done.
+func waitFor(ctx context.Context, limit, pause time.Duration, try func() error) error {
+	end := time.After(limit)
+	for {
+		err := try()
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-end:
+			return err
+		case <-time.After(pause):
+		}
+	}
+}
+
 // restoreCommand is -restore-definitions: it defines again the VMs of the copy
 // in dir and writes {"vms":[...]} as one line to out. It returns 0 once it has
 // gone through the copy, whatever became of each VM, and 1 without a line when
@@ -258,24 +277,17 @@ func restoreCommand(ctx context.Context, dir string, out io.Writer) int {
 		return 1
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, restoreWait)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	conn := libvirt.New(config.LibvirtSockets(), config.LibvirtInfo.URI)
 	go conn.Run(ctx)
 
+	// the limit is on this wait alone: the connection stays for the work that follows
 	var l *golibvirt.Libvirt
-	for {
-		if l, err = conn.Get(); err == nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			cancel()
-			logger.Error("libvirt does not answer: no VM was put back", zap.Error(err))
-			return 1
-		case <-time.After(500 * time.Millisecond):
-		}
+	if err := waitFor(ctx, restoreWait, 500*time.Millisecond, func() (err error) { l, err = conn.Get(); return err }); err != nil {
+		logger.Error("libvirt does not answer: no VM was put back", zap.Error(err))
+		return 1
 	}
-	defer cancel()
 
 	// what the service does on every connection, and is safe next to it
 	if _, err := libvirt.EnsurePool(l, config.StoragePath()); err != nil {

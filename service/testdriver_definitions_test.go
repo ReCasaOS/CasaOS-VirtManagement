@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	golibvirt "github.com/digitalocean/go-libvirt"
 
@@ -190,5 +191,36 @@ func TestDriverAVMWithoutItsDiskIsNotDefined(t *testing.T) {
 	}
 	if _, err := vms.Get(vm.Id); err == nil {
 		t.Fatal("a VM without its disk was defined")
+	}
+}
+
+// What another process changes in libvirt raises no event here: -restore-definitions
+// gives a VM its address and its autostart after the event of its definition.
+func TestDriverTheCopyCatchesWhatNoEventTold(t *testing.T) {
+	vms, _ := testDriverVMs(t)
+	vm, _ := savedCopy(t, vms)
+	dir := config.DefinitionsInfo.Path
+	if !indexIn(t, dir).VMs[0].Autostart {
+		t.Fatal("the VM of the copy was to start with the box")
+	}
+
+	old := definitionsEvery
+	definitionsEvery = 20 * time.Millisecond
+	t.Cleanup(func() { definitionsEvery = old })
+	go vms.RunDefinitions(t.Context())
+
+	l, _ := vms.conn.Get()
+	dom, err := l.DomainLookupByName(vm.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := setAutostart(l, dom, false); err != nil {
+		t.Fatal(err)
+	}
+
+	for end := time.Now().Add(5 * time.Second); indexIn(t, dir).VMs[0].Autostart; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the copy never saw the change")
+		}
 	}
 }

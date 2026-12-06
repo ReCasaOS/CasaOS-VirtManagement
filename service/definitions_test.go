@@ -179,3 +179,23 @@ func TestTheChangeHookHearsWhatChangesADefinition(t *testing.T) {
 		t.Errorf("the change hook heard %v", heard)
 	}
 }
+
+// A pass that changes nothing writes nothing: the passes are many.
+func TestAFileThatDidNotChangeIsNotWrittenAgain(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "a.xml")
+	if err := writeFileAtomic(name, []byte("same")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(name), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(name), 0o700) })
+	before, _ := os.Stat(name)
+
+	if err := writeFileAtomic(name, []byte("same")); err != nil {
+		t.Fatalf("the same content was written again: %v", err)
+	}
+	if after, _ := os.Stat(name); !os.SameFile(before, after) || !after.ModTime().Equal(before.ModTime()) {
+		t.Error("the file was replaced")
+	}
+}

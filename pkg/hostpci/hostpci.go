@@ -83,10 +83,13 @@ func List(sysPCI, sysIOMMU string) (cards []Card, iommu bool) {
 			continue
 		}
 
-		vendor, label := "other", "GPU"
-		if v, ok := vendors[read(dir, "vendor")]; ok {
-			vendor, label = v[0], v[1]
+		// as AppManagement's pkg/gpu: another vendor's display device is a server board's BMC chip
+		// (Matrox, ASPEED) or an emulated screen, the box's console and no card for a VM
+		v, ok := vendors[read(dir, "vendor")]
+		if !ok {
+			continue
 		}
+		vendor, label := v[0], v[1]
 		c := Card{
 			Address:     d.Name(),
 			VendorID:    strings.TrimPrefix(read(dir, "vendor"), "0x"),

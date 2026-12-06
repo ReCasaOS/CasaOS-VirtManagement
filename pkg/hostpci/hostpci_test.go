@@ -141,14 +141,27 @@ func TestOnlyCard(t *testing.T) {
 
 func TestBootDisplayAndNoDriver(t *testing.T) {
 	pci, io := fake(t, map[string]string{
-		"pci/0000:03:00.0/class":    "0x030000",
-		"pci/0000:03:00.0/vendor":   "0x1234",
-		"pci/0000:03:00.0/device":   "0x0001",
-		"pci/0000:03:00.0/boot_vga": "1",
+		"pci/0000:00:02.0/class":    "0x030000",
+		"pci/0000:00:02.0/vendor":   "0x8086",
+		"pci/0000:00:02.0/device":   "0x4680",
+		"pci/0000:00:02.0/boot_vga": "1",
 	})
 	c, _ := List(pci, io)
-	if !c[0].BootDisplay || c[0].Driver != "" || c[0].Vendor != "other" || c[0].Name != "GPU (1234:0001)" {
+	if !c[0].BootDisplay || c[0].Driver != "" || c[0].Vendor != "intel" || c[0].Name != "Intel GPU (8086:4680)" {
 		t.Fatalf("got %+v", c[0])
+	}
+}
+
+func TestAServerBoardDisplayChipIsNoCard(t *testing.T) {
+	// the display chip of a server board's BMC (Matrox G200eW) is the box's console, not a card for a VM
+	pci, io := fake(t, map[string]string{
+		"pci/0000:03:03.0/class":    "0x030000",
+		"pci/0000:03:03.0/vendor":   "0x102b",
+		"pci/0000:03:03.0/device":   "0x0532",
+		"pci/0000:03:03.0/boot_vga": "1",
+	})
+	if c, _ := List(pci, io); len(c) != 0 {
+		t.Fatalf("got %+v, want no card", c)
 	}
 }
 

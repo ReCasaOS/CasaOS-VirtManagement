@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"go/format"
 	"go/parser"
 	"go/token"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/libvirt"
@@ -92,5 +94,55 @@ func TestMainWiresTheStatisticsInOrder(t *testing.T) {
 	}
 	if n := strings.Count(src, "service.NewStats("); n != 1 {
 		t.Errorf("service.NewStats called %d times: main must open the statistics through openStats only", n)
+	}
+}
+
+// The flag that puts definitions back must never reach what the service
+// publishes: its address file and its gateway route belong to the running service.
+func TestTheRestoreFlagLeavesBeforeAnythingIsPublished(t *testing.T) {
+	raw, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(raw)
+	at := strings.Index(src, "os.Exit(restoreCommand(")
+	if at < 0 {
+		t.Fatal("main no longer hands -restore-definitions to restoreCommand")
+	}
+	for _, published := range []string{"events.Register(ctx)", "net.Listen(", "CreateRoute("} {
+		if i := strings.Index(src, published); i < 0 || i < at {
+			t.Errorf("%s comes before the restore flag is handled (or is gone)", published)
+		}
+	}
+}
+
+func TestAnUnreadableFolderEndsTheRestoreCommandWithoutALine(t *testing.T) {
+	logger.LogInitConsoleOnly()
+	var out strings.Builder
+	if code := restoreCommand(t.Context(), t.TempDir(), &out); code != 1 || out.Len() != 0 {
+		t.Fatalf("code %d, output %q", code, out.String())
+	}
+}
+
+// The limit is on the wait for libvirt alone: the work that follows is not cut by it.
+func TestTheWaitForLibvirtIsTheOnlyThingTimed(t *testing.T) {
+	tries := 0
+	err := waitFor(t.Context(), time.Second, time.Millisecond, func() error {
+		if tries++; tries < 3 {
+			return errors.New("not yet")
+		}
+		return nil
+	})
+	if err != nil || tries != 3 {
+		t.Fatalf("%v after %d tries", err, tries)
+	}
+
+	if err := waitFor(t.Context(), 5*time.Millisecond, time.Millisecond, func() error { return errors.New("never") }); err == nil || err.Error() != "never" {
+		t.Fatalf("a libvirt that never answers: %v", err)
+	}
+
+	raw, _ := os.ReadFile("main.go")
+	if strings.Contains(string(raw), "context.WithTimeout(ctx, restoreWait)") {
+		t.Error("the whole command is cut at the wait's limit")
 	}
 }

@@ -70,3 +70,35 @@ func TestMaxUploadBytes(t *testing.T) {
 		}
 	}
 }
+
+func TestTheDefinitionsFolderHasADefaultAndCanBeSet(t *testing.T) {
+	sample, err := os.ReadFile("../../build/sysroot/etc/casaos/virt-management.conf.sample")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := *DefinitionsInfo
+	t.Cleanup(func() { *DefinitionsInfo = old })
+
+	upgraded := filepath.Join(t.TempDir(), "upgraded.conf")
+	if err := os.WriteFile(upgraded, []byte("[libvirt]\nURI =\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	InitSetup(upgraded, "")
+	if DefinitionsInfo.Path != "/var/lib/casaos/virt-definitions" {
+		t.Errorf("without [definitions]: %q", DefinitionsInfo.Path)
+	}
+
+	InitSetup(filepath.Join(t.TempDir(), "new.conf"), string(sample))
+	if DefinitionsInfo.Path != "/var/lib/casaos/virt-definitions" {
+		t.Errorf("from the sample: %q", DefinitionsInfo.Path)
+	}
+
+	conf := filepath.Join(t.TempDir(), "set.conf")
+	if err := os.WriteFile(conf, []byte("[definitions]\nPath = /srv/definitions\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	InitSetup(conf, "")
+	if DefinitionsInfo.Path != "/srv/definitions" {
+		t.Errorf("set: %q", DefinitionsInfo.Path)
+	}
+}

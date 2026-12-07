@@ -30,3 +30,7 @@ MaxUploadGiB = 64
 [stats]
 ; the VMs' statistics history (7 days) and alert settings
 Path = /var/lib/casaos/stats/virt_management
+
+[definitions]
+; a copy of each VM's definition and UEFI variables, for the backup of the box
+Path = /var/lib/casaos/virt-definitions

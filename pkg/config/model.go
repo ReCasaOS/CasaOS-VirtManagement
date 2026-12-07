@@ -34,6 +34,12 @@ type StatsModel struct {
 	Path string
 }
 
+// DefinitionsModel is where the copy of the VM definitions is kept: what a
+// backup of the box takes, since libvirt keeps them on the system disk.
+type DefinitionsModel struct {
+	Path string
+}
+
 // ImagesModel bounds what the browser can upload into the iso folder.
 type ImagesModel struct {
 	// MaxUploadGiB is the largest upload; 0 or less is the default, 64.

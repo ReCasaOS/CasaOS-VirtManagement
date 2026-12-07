@@ -52,11 +52,17 @@ type VMs struct {
 
 	// maint is the maintenance around an upgrade of the operating system.
 	maint maintenance
+
+	// the copy of the definitions: defQueue asks for a pass, defGone names the
+	// VMs deleted since the last one, defMu keeps two writes apart
+	defQueue chan struct{}
+	defGone  []string
+	defMu    sync.Mutex
 }
 
 func NewVMs(ctx context.Context, conn *libvirt.Conn, events *Events, net libvirt.NetworkSpec, fw *firewall.Firewall) *VMs {
 	downloads := NewDownloads(ctx, func() string { return filepath.Join(config.StoragePath(), ISOFolderName) })
-	return &VMs{conn: conn, events: events, ctx: ctx, creating: map[string]bool{}, net: net, fw: fw,
+	return &VMs{conn: conn, events: events, ctx: ctx, creating: map[string]bool{}, net: net, fw: fw, defQueue: make(chan struct{}, 1),
 		Downloads: downloads, Uploads: NewUploads(downloads, config.MaxUploadBytes())}
 }
 

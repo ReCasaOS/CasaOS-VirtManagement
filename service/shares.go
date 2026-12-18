@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ReCasaOS/CasaOS-Common/utils/appdata"
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/codegen"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/libvirt"
@@ -52,6 +54,9 @@ func ValidateShareFolder(path string) (string, error) {
 	}
 	if filepath.Base(resolved) == "AppData" && slices.Contains(StorageRoots, filepath.Dir(resolved)) {
 		return "", fmt.Errorf("%w: give one app's folder inside %s, not all of it", ErrInvalid, resolved)
+	}
+	if err := appdata.CheckExport(context.Background(), resolved); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 
 	return resolved, nil

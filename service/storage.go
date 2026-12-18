@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ReCasaOS/CasaOS-Common/utils/appdata"
 	"github.com/ReCasaOS/CasaOS-Common/utils/logger"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/codegen"
 	"github.com/ReCasaOS/CasaOS-VirtManagement/pkg/config"
@@ -53,6 +54,9 @@ func ValidateStorageFolder(path string) (string, error) {
 
 	if !underStorageRoots(resolved) {
 		return "", fmt.Errorf("%w: VM disks go under %s", ErrInvalid, strings.Join(StorageRoots, " or "))
+	}
+	if err := appdata.RefuseManagedOverlap(resolved); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 
 	return resolved, nil
